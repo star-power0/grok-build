@@ -248,24 +248,13 @@ fn conversation_item_to_input_items(
             items
         }
         ConversationItem::ToolResult(t) => {
-            let output = if t.images.is_empty() || !supports_vision {
-                rs::FunctionCallOutput::Text(t.content.as_ref().to_owned())
-            } else {
-                let mut parts: Vec<rs::InputContent> =
-                    vec![rs::InputContent::InputText(rs::InputTextContent {
-                        text: t.content.as_ref().to_owned(),
-                    })];
-                for img in &t.images {
-                    if let ContentPart::Image { url } = img {
-                        parts.push(rs::InputContent::InputImage(rs::InputImageContent {
-                            detail: rs::ImageDetail::Auto,
-                            file_id: None,
-                            image_url: Some(url.as_ref().to_owned()),
-                        }));
-                    }
-                }
-                rs::FunctionCallOutput::Content(parts)
-            };
+            // Responses API `function_call_output` only accepts text content;
+            // an InputImage block inside a tool output is rejected by strict
+            // relays (HTTP 400). Tool results carrying image blocks (e.g.
+            // read_file on an image) are collapsed to text — image pixels
+            // reach the model through the user-message multimodal path
+            // (@path refs / attachments) instead.
+            let output = rs::FunctionCallOutput::Text(t.content.as_ref().to_owned());
             vec![rs::InputItem::Item(rs::Item::FunctionCallOutput(
                 rs::FunctionCallOutputItemParam {
                     call_id: t.tool_call_id.clone(),

@@ -154,31 +154,13 @@ pub fn conversation_item_to_chat_message(
             }
         }
         ConversationItem::ToolResult(t) => {
-            if t.images.is_empty() || !supports_vision {
-                ChatRequestMessage::tool(t.tool_call_id, t.content.as_ref().to_owned())
-            } else {
-                let mut blocks = vec![ChatContentBlock::Text {
-                    text: t.content.as_ref().to_owned(),
-                }];
-                for img in t.images {
-                    if let ContentPart::Image { url } = img {
-                        blocks.push(ChatContentBlock::ImageUrl {
-                            image_url: ImageUrl {
-                                url: url.as_ref().to_owned(),
-                            },
-                        });
-                    }
-                }
-                ChatRequestMessage {
-                    role: Role::Tool,
-                    content: MessageContent::Blocks(blocks),
-                    name: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some(t.tool_call_id),
-                    model_id: None,
-                    reasoning_content: None,
-                }
-            }
+            // OpenAI chat/completions tool messages only accept text content
+            // (a string or text blocks); an ImageUrl block inside a tool
+            // message is rejected by strict relays (HTTP 400). Tool results
+            // carrying image blocks (e.g. read_file on an image) are
+            // collapsed to text — image pixels reach the model through the
+            // user-message multimodal path (@path refs / attachments) instead.
+            ChatRequestMessage::tool(t.tool_call_id, t.content.as_ref().to_owned())
         }
         // Backend tool calls have no Chat Completions equivalent.
         // Emit a synthetic assistant message so the model sees context

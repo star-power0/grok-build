@@ -5149,7 +5149,7 @@ mod tests {
             ConversationItem::assistant("answer"),
         ];
 
-        let msgs = conversation_to_chat_messages(items);
+        let msgs = conversation_to_chat_messages(items, true);
         assert_eq!(msgs.len(), 2, "user + assistant; reasoning items folded");
         assert_eq!(msgs[0].role, Role::User);
         assert_eq!(msgs[1].role, Role::Assistant);
@@ -5175,7 +5175,7 @@ mod tests {
                 status: None,
             }),
         ];
-        let msgs = conversation_to_chat_messages(items);
+        let msgs = conversation_to_chat_messages(items, true);
         assert_eq!(
             msgs.len(),
             1,
@@ -5209,7 +5209,7 @@ mod tests {
             ConversationItem::assistant("answer"),
         ];
 
-        let msgs = conversation_to_chat_messages(items);
+        let msgs = conversation_to_chat_messages(items, true);
 
         assert_eq!(msgs.len(), 3, "user + synthetic BTC assistant + assistant");
         assert_eq!(msgs[0].role, Role::User);
@@ -5253,7 +5253,7 @@ mod tests {
             }),
         });
 
-        let msg = conversation_item_to_chat_message(item);
+        let msg = conversation_item_to_chat_message(item, true);
 
         assert_eq!(msg.role, Role::Assistant);
         assert_eq!(msg.text_content(), "[backend web_search] search: capybaras");

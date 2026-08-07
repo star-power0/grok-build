@@ -161,7 +161,7 @@ fn test_messages_request_previous_tip_skips_a_trailing_user_run() {
 
 #[test]
 fn test_messages_request_cache_breakpoint_marks_an_image_tip() {
-    let req = ConversationRequest::from_items(vec![
+    let mut req = ConversationRequest::from_items(vec![
         ConversationItem::system("You are a helpful assistant."),
         ConversationItem::User(UserItem {
             content: vec![
@@ -176,6 +176,8 @@ fn test_messages_request_cache_breakpoint_marks_an_image_tip() {
         }),
     ])
     .with_model("messages-compatible-model");
+    // Image tips only exist on a vision-capable backend; the request must opt in.
+    req.supports_vision = true;
 
     let json = serde_json::to_value(build_messages_request(&req)).unwrap();
     let blocks = json["messages"][0]["content"].as_array().unwrap();
@@ -419,7 +421,7 @@ fn test_btw_cross_api_messages_no_regressions() {
 
 #[test]
 fn test_tool_result_with_images_to_anthropic() {
-    let req = ConversationRequest::from_items(vec![
+    let mut req = ConversationRequest::from_items(vec![
         ConversationItem::user("Read this"),
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
@@ -440,6 +442,8 @@ fn test_tool_result_with_images_to_anthropic() {
             }],
         ),
     ]);
+    // Anthropic tool_result keeps image blocks only on a vision-capable request.
+    req.supports_vision = true;
 
     let messages_req = build_messages_request(&req);
 

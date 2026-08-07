@@ -1112,17 +1112,12 @@ fn test_tool_result_with_images_to_responses_api() {
     assert_eq!(fco_items.len(), 1);
     assert_eq!(fco_items[0].call_id, "call_1");
 
-    // Should be Content variant, not Text
-    let rs::FunctionCallOutput::Content(parts) = &fco_items[0].output else {
-        panic!("Expected Content output with images, got Text");
+    // Responses API function_call_output only accepts text; image blocks are
+    // collapsed to text so strict relays don't reject with 400.
+    let rs::FunctionCallOutput::Text(text) = &fco_items[0].output else {
+        panic!("Expected Text output with images (collapsed), got {:?}", fco_items[0].output);
     };
-    assert_eq!(parts.len(), 2, "Expected text + 1 image");
-    assert!(
-        matches!(&parts[0], rs::InputContent::InputText(t) if t.text == "Read image file: photo.png")
-    );
-    assert!(
-        matches!(&parts[1], rs::InputContent::InputImage(img) if img.image_url.as_deref() == Some("data:image/png;base64,iVBOR"))
-    );
+    assert_eq!(text, "Read image file: photo.png");
 }
 
 #[test]

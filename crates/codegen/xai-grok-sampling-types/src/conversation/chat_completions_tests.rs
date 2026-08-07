@@ -15,12 +15,12 @@ fn make_test_tool() -> ToolSpec {
 #[test]
 fn test_conversation_item_roundtrip() {
     let system = ConversationItem::system("You are a helpful assistant.");
-    let chat_msg = conversation_item_to_chat_message(system.clone());
+    let chat_msg = conversation_item_to_chat_message(system.clone(), true);
     let back: ConversationItem = chat_msg.into();
     assert_eq!(back.text_content(), "You are a helpful assistant.");
 
     let user = ConversationItem::user("Hello!");
-    let chat_msg = conversation_item_to_chat_message(user);
+    let chat_msg = conversation_item_to_chat_message(user, true);
     let back: ConversationItem = chat_msg.into();
     assert_eq!(back.text_content(), "Hello!");
 
@@ -29,13 +29,13 @@ fn test_conversation_item_roundtrip() {
     // `conversation_to_chat_messages` helper is what carries reasoning
     // through; tested separately).
     let assistant = ConversationItem::assistant_with_model("Hi there!", "grok-3");
-    let chat_msg = conversation_item_to_chat_message(assistant);
+    let chat_msg = conversation_item_to_chat_message(assistant, true);
     assert_eq!(chat_msg.reasoning_content, None);
     let back: ConversationItem = chat_msg.into();
     assert_eq!(back.text_content(), "Hi there!");
 
     let tool_result = ConversationItem::tool_result("call_123", "Result data");
-    let chat_msg = conversation_item_to_chat_message(tool_result);
+    let chat_msg = conversation_item_to_chat_message(tool_result, true);
     assert_eq!(chat_msg.tool_call_id, Some("call_123".to_string()));
 }
 
@@ -69,7 +69,7 @@ fn test_user_with_image() {
     );
 
     // Convert to chat request and verify
-    let chat_msg = conversation_item_to_chat_message(user);
+    let chat_msg = conversation_item_to_chat_message(user, true);
     let blocks = chat_msg.content.blocks();
     assert_eq!(blocks.len(), 2);
     assert_matches!(
@@ -152,7 +152,7 @@ fn test_tool_calls_roundtrip_to_chat_request() {
 
     let item = ConversationItem::assistant_tool_calls(vec![tool_call.clone()]);
 
-    let chat_msg = conversation_item_to_chat_message(item.clone());
+    let chat_msg = conversation_item_to_chat_message(item.clone(), true);
     assert_eq!(chat_msg.tool_calls.len(), 1);
     assert_eq!(chat_msg.tool_calls[0].id, Some("call_abc123".to_string()));
     assert_eq!(chat_msg.tool_calls[0].function.name, "read_file");
@@ -196,7 +196,7 @@ fn test_multiple_tool_calls_roundtrip() {
 
     let item = ConversationItem::assistant_tool_calls(tool_calls);
 
-    let chat_msg = conversation_item_to_chat_message(item);
+    let chat_msg = conversation_item_to_chat_message(item, true);
     assert_eq!(chat_msg.tool_calls.len(), 3);
     assert_eq!(chat_msg.tool_calls[0].function.name, "read_file");
     assert_eq!(chat_msg.tool_calls[1].function.name, "bash");
@@ -229,7 +229,7 @@ fn test_assistant_with_content_and_tool_calls() {
     };
 
     let item = ConversationItem::Assistant(assistant.clone());
-    let chat_msg = conversation_item_to_chat_message(item);
+    let chat_msg = conversation_item_to_chat_message(item, true);
 
     assert_eq!(chat_msg.text_content(), "Let me help you with that.");
     assert_eq!(chat_msg.tool_calls.len(), 1);
@@ -335,7 +335,7 @@ fn test_user_with_multiple_images() {
 
     let user = ConversationItem::user_with_parts(parts);
 
-    let chat_msg = conversation_item_to_chat_message(user);
+    let chat_msg = conversation_item_to_chat_message(user, true);
     let blocks = chat_msg.content.blocks();
     assert_eq!(blocks.len(), 4);
     assert_matches!(&blocks[0], ChatContentBlock::Text { text } if text == "Compare these images:");
@@ -361,7 +361,7 @@ fn test_malformed_tool_arguments_sanitized_to_empty_object_in_chat_request() {
     };
 
     let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
-    let chat_msg = conversation_item_to_chat_message(item);
+    let chat_msg = conversation_item_to_chat_message(item, true);
 
     // Arguments must be replaced with valid JSON.
     let sanitized = &chat_msg.tool_calls[0].function.arguments;
@@ -385,7 +385,7 @@ fn test_valid_tool_arguments_pass_through_unchanged_in_chat_request() {
     };
 
     let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
-    let chat_msg = conversation_item_to_chat_message(item);
+    let chat_msg = conversation_item_to_chat_message(item, true);
     assert_eq!(
         chat_msg.tool_calls[0].function.arguments, valid_args,
         "valid arguments must not be modified"
@@ -511,7 +511,7 @@ fn test_sanitize_non_ascii_args_preview_does_not_panic() {
     };
     // Must not panic.
     let item = ConversationItem::assistant_tool_calls(vec![tool_call]);
-    let chat_msg = conversation_item_to_chat_message(item);
+    let chat_msg = conversation_item_to_chat_message(item, true);
     assert_eq!(
         chat_msg.tool_calls[0].function.arguments, "{}",
         "malformed non-ASCII arguments must be sanitized to {{}}"
@@ -523,7 +523,7 @@ fn test_sanitize_non_ascii_args_preview_does_not_panic() {
         arguments: bad_args.clone().into(),
     };
     let item_valid = ConversationItem::assistant_tool_calls(vec![tool_call_valid]);
-    let chat_msg_valid = conversation_item_to_chat_message(item_valid);
+    let chat_msg_valid = conversation_item_to_chat_message(item_valid, true);
     assert_eq!(
         chat_msg_valid.tool_calls[0].function.arguments, bad_args,
         "valid non-ASCII arguments must pass through unchanged"
@@ -540,24 +540,19 @@ fn test_tool_result_with_images_to_chat_completions() {
         }],
     );
 
-    let msg = conversation_item_to_chat_message(item);
+    let msg = conversation_item_to_chat_message(item, true);
     assert_eq!(msg.role, Role::Tool);
     assert_eq!(msg.tool_call_id, Some("call_1".to_string()));
 
-    // Should be Blocks, not Text
-    let MessageContent::Blocks(blocks) = &msg.content else {
+    // OpenAI chat/completions tool messages only accept text content; the
+    // image block is collapsed to text so strict relays don't reject with 400.
+    let MessageContent::Text(text) = &msg.content else {
         panic!(
-            "Expected Blocks content for image tool result, got {:?}",
+            "Expected Text content for image tool result (collapsed), got {:?}",
             msg.content
         );
     };
-    assert_eq!(blocks.len(), 2);
-    assert!(
-        matches!(&blocks[0], ChatContentBlock::Text { text } if text == "Read image file: photo.png")
-    );
-    assert!(
-        matches!(&blocks[1], ChatContentBlock::ImageUrl { image_url } if image_url.url == "data:image/png;base64,iVBOR")
-    );
+    assert_eq!(text, "Read image file: photo.png");
 }
 
 #[test]
@@ -573,7 +568,7 @@ fn conversation_to_chat_messages_drops_reasoning_when_user_intervenes() {
         ConversationItem::assistant("answer"),
     ];
 
-    let msgs = conversation_to_chat_messages(items);
+    let msgs = conversation_to_chat_messages(items, true);
 
     assert_eq!(
         msgs.len(),
@@ -609,7 +604,7 @@ fn upgrade_then_fold_through_conversation_to_chat_messages() {
     let assistant: ConversationItem = serde_json::from_value(raw).unwrap();
     siblings.push(assistant);
 
-    let msgs = conversation_to_chat_messages(siblings);
+    let msgs = conversation_to_chat_messages(siblings, true);
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].role, Role::Assistant);
     assert_eq!(
