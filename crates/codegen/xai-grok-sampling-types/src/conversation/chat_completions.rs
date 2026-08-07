@@ -68,14 +68,22 @@ impl From<ChatRequestMessage> for ConversationItem {
 /// carries `reasoning_content` on the *following* assistant message, which a
 /// single item cannot see, so use [`conversation_to_chat_messages`] instead
 /// when reasoning must survive.
-pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestMessage {
+///
+/// `supports_vision` gates image content: when false, `ContentPart::Image`
+/// parts are dropped (user messages collapse to text; tool-result images are
+/// skipped) so a non-multimodal endpoint never sees an `image_url` block.
+pub fn conversation_item_to_chat_message(
+    item: ConversationItem,
+    supports_vision: bool,
+) -> ChatRequestMessage {
     match item {
         ConversationItem::System(s) => ChatRequestMessage::system(s.content.as_ref()),
         ConversationItem::User(u) => {
-            let has_images = u
+            let had_images = u
                 .content
                 .iter()
                 .any(|p| matches!(p, ContentPart::Image { .. }));
+            let has_images = supports_vision && had_images;
             // Collapse to a single text block when there are no images, as
             // the pre-blocks behavior did.
             let content = if !has_images {
@@ -88,6 +96,14 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
+                // A message that was only images must not serialize to an
+                // empty content when vision is off — the model should still
+                // learn an image was dropped.
+                let text = if text.is_empty() && had_images {
+                    "[image removed: the current model does not support vision]".to_owned()
+                } else {
+                    text
+                };
                 MessageContent::Text(text)
             } else {
                 let blocks: Vec<ChatContentBlock> = u
@@ -138,7 +154,7 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
             }
         }
         ConversationItem::ToolResult(t) => {
-            if t.images.is_empty() {
+            if t.images.is_empty() || !supports_vision {
                 ChatRequestMessage::tool(t.tool_call_id, t.content.as_ref().to_owned())
             } else {
                 let mut blocks = vec![ChatContentBlock::Text {
@@ -188,7 +204,10 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
 /// `reasoning_content` of the following `Assistant`; a `BackendToolCall` in
 /// between does not break the fold, any other item clears it, and reasoning
 /// with no following assistant is dropped.
-pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRequestMessage> {
+pub fn conversation_to_chat_messages(
+    items: Vec<ConversationItem>,
+    supports_vision: bool,
+) -> Vec<ChatRequestMessage> {
     let mut out: Vec<ChatRequestMessage> = Vec::with_capacity(items.len());
     let mut pending_reasoning: Vec<String> = Vec::new();
 
@@ -201,7 +220,7 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
                 }
             }
             ConversationItem::Assistant(_) => {
-                let mut msg = conversation_item_to_chat_message(item);
+                let mut msg = conversation_item_to_chat_message(item, supports_vision);
                 if !pending_reasoning.is_empty() {
                     msg.reasoning_content = Some(pending_reasoning.join("\n"));
                     pending_reasoning.clear();
@@ -211,11 +230,11 @@ pub fn conversation_to_chat_messages(items: Vec<ConversationItem>) -> Vec<ChatRe
             ConversationItem::BackendToolCall(_) => {
                 // Keep `pending_reasoning` so it still folds onto the
                 // following assistant, as the Responses path does.
-                out.push(conversation_item_to_chat_message(item));
+                out.push(conversation_item_to_chat_message(item, supports_vision));
             }
             other => {
                 pending_reasoning.clear();
-                out.push(conversation_item_to_chat_message(other));
+                out.push(conversation_item_to_chat_message(other, supports_vision));
             }
         }
     }
@@ -251,7 +270,8 @@ impl From<ChatResponseMessage> for ConversationItem {
 
 impl From<ConversationRequest> for ChatCompletionRequest {
     fn from(req: ConversationRequest) -> Self {
-        let messages: Vec<ChatRequestMessage> = conversation_to_chat_messages(req.items);
+        let messages: Vec<ChatRequestMessage> =
+            conversation_to_chat_messages(req.items, req.supports_vision);
 
         let tools_is_empty = req.tools.is_empty();
         let tools: Option<Vec<ToolDefinition>> = if tools_is_empty {

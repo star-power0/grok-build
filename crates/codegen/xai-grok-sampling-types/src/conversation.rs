@@ -622,6 +622,14 @@ pub struct ConversationRequest {
     pub reasoning_effort: Option<crate::ReasoningEffort>,
     /// JSON Schema for structured output (strict mode).
     pub json_schema: Option<serde_json::Value>,
+    /// Whether the target model accepts image content (multimodal). When
+    /// false, image parts are dropped at serialization time — both from user
+    /// messages and tool results — so a non-vision endpoint (e.g. DeepSeek's
+    /// chat completions) never receives an `image_url` content variant it
+    /// rejects with a 400. All production construction sites set this
+    /// explicitly from the model config; `Default` (false) only affects
+    /// placeholder requests in tests.
+    pub supports_vision: bool,
     /// Sticky routing key for prompt-cache reuse; overrides `x_grok_conv_id` for routing.
     pub prompt_cache_key: Option<String>,
 }

@@ -166,7 +166,7 @@ pub(super) fn build_responses_input(req: &ConversationRequest) -> rs::InputParam
     let items: Vec<rs::InputItem> = req
         .items
         .iter()
-        .flat_map(conversation_item_to_input_items)
+        .flat_map(|item| conversation_item_to_input_items(item, req.supports_vision))
         .collect();
     rs::InputParam::Items(items)
 }
@@ -195,7 +195,10 @@ pub fn patch_reasoning_text_types(body: &mut serde_json::Value) {
     }
 }
 
-fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputItem> {
+fn conversation_item_to_input_items(
+    item: &ConversationItem,
+    supports_vision: bool,
+) -> Vec<rs::InputItem> {
     match item {
         ConversationItem::System(s) => {
             vec![rs::InputItem::EasyMessage(rs::EasyInputMessage {
@@ -205,7 +208,7 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
             })]
         }
         ConversationItem::User(u) => {
-            let content = content_parts_to_easy_input_content(&u.content);
+            let content = content_parts_to_easy_input_content(&u.content, supports_vision);
             vec![rs::InputItem::EasyMessage(rs::EasyInputMessage {
                 r#type: rs::MessageType::Message,
                 role: rs::Role::User,
@@ -245,7 +248,7 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
             items
         }
         ConversationItem::ToolResult(t) => {
-            let output = if t.images.is_empty() {
+            let output = if t.images.is_empty() || !supports_vision {
                 rs::FunctionCallOutput::Text(t.content.as_ref().to_owned())
             } else {
                 let mut parts: Vec<rs::InputContent> =
@@ -288,26 +291,45 @@ fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<rs::InputIte
     }
 }
 
-fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputContent {
+fn content_parts_to_easy_input_content(
+    parts: &[ContentPart],
+    supports_vision: bool,
+) -> rs::EasyInputContent {
     if parts.len() == 1
         && let ContentPart::Text { text } = &parts[0]
     {
         return rs::EasyInputContent::Text(text.as_ref().to_owned());
     }
 
+    let had_images = parts
+        .iter()
+        .any(|part| matches!(part, ContentPart::Image { .. }));
     let items: Vec<rs::InputContent> = parts
         .iter()
-        .map(|part| match part {
-            ContentPart::Text { text } => rs::InputContent::InputText(rs::InputTextContent {
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(rs::InputContent::InputText(rs::InputTextContent {
                 text: text.as_ref().to_owned(),
-            }),
-            ContentPart::Image { url } => rs::InputContent::InputImage(rs::InputImageContent {
-                image_url: Some(url.as_ref().to_owned()),
-                file_id: None,
-                detail: rs::ImageDetail::default(),
-            }),
+            })),
+            ContentPart::Image { url } if supports_vision => {
+                Some(rs::InputContent::InputImage(rs::InputImageContent {
+                    image_url: Some(url.as_ref().to_owned()),
+                    file_id: None,
+                    detail: rs::ImageDetail::default(),
+                }))
+            }
+            // Non-vision model: drop image pixels so the endpoint never sees
+            // an image input variant it rejects.
+            ContentPart::Image { .. } => None,
         })
         .collect();
+
+    if items.is_empty() && had_images {
+        // The message was only images — keep a text marker so the model
+        // knows an image was dropped instead of sending empty content.
+        return rs::EasyInputContent::Text(
+            "[image removed: the current model does not support vision]".to_owned(),
+        );
+    }
 
     rs::EasyInputContent::ContentList(items)
 }

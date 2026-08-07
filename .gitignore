@@ -1,3 +1,8 @@
 /target
 **/*.rs.bk
 .DS_Store
+
+# Local toolchain (protoc, include) — not part of the source
+/bin/protoc.exe
+/bin/protoc.dotslash.bak
+/include/

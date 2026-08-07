@@ -702,26 +702,38 @@ impl SessionActor {
         }
         self.drain_between_turn_completions().await;
         self.inject_workflow_status_reminder().await;
+        let supports_vision = self
+            .chat_state_handle
+            .get_sampling_config()
+            .await
+            .map(|c| c.supports_vision)
+            .unwrap_or(true);
         let user_message = if user_images.is_empty() {
             user_message
         } else if self.is_cursor_harness() {
             self.transcribe_user_images(user_message, &user_images)
                 .await?
-        } else {
+        } else if supports_vision {
+            // Multimodal model: the pixels travel inline as base64 content
+            // parts below (added via `add_image`), so no path text is
+            // injected into the prompt. Persist to the assets dir anyway so
+            // harnesses that read images off disk keep working.
             let session_dir =
                 crate::session::persistence::session_dir(&crate::session::info::Info {
                     id: self.session_info.id.clone(),
                     cwd: self.session_info.cwd.clone(),
                 });
-            crate::session::image_describe::persist_and_prepend_image_files(
-                &session_dir,
-                &user_images,
-                &user_message,
-            )
-            .map_err(|e| {
-                acp::Error::internal_error()
-                    .data(format!("failed to save user images to assets dir: {e}"))
-            })?
+            crate::session::image_describe::persist_user_images(&session_dir, &user_images)
+                .map_err(|e| {
+                    acp::Error::internal_error()
+                        .data(format!("failed to save user images to assets dir: {e}"))
+                })?;
+            user_message
+        } else {
+            // Non-vision model (e.g. DeepSeek): drop the images entirely so
+            // the request never carries `image_url` blocks the endpoint
+            // rejects with a 400.
+            user_message
         };
         let attached_image_refs = if self.is_cursor_harness() {
             Vec::new()
@@ -778,7 +790,7 @@ impl SessionActor {
                 }
             };
             user_chat.set_prompt_index(current_prompt_index);
-            if !self.is_cursor_harness() {
+            if !self.is_cursor_harness() && supports_vision {
                 for image in &user_images {
                     user_chat.add_image(pick_user_image_url(image));
                 }

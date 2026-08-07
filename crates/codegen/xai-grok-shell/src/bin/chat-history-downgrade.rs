@@ -93,7 +93,7 @@ fn convert_line(
     // Parse as v1, fall back to v0 passthrough.
     let mut chat_msg: ChatRequestMessage =
         match serde_json::from_value::<ConversationItem>(raw.clone()) {
-            Ok(item) => conversation_item_to_chat_message(item),
+            Ok(item) => conversation_item_to_chat_message(item, true),
             Err(v1_err) => serde_json::from_value::<ChatRequestMessage>(raw)
                 .map_err(|_| anyhow::anyhow!("failed to parse as v1 or v0: {v1_err}"))?,
         };

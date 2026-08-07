@@ -205,12 +205,15 @@ pub fn stream_chat_completions<'a>(
                     let mut name_for_event: Option<String> = None;
                     let mut args_for_event: Option<String> = None;
 
-                    if let Some(id) = tc_delta.id {
+                    // Relay proxies (paidyun/puls) send empty `id` and `function.name`
+                    // in every chunk after the first; ignore empties so the real
+                    // tool call id/name is not overwritten.
+                    if let Some(id) = tc_delta.id.filter(|i| !i.is_empty()) {
                         entry.0 = id.clone();
                         id_for_event = Some(id);
                     }
                     if let Some(func) = tc_delta.function {
-                        if let Some(name) = func.name {
+                        if let Some(name) = func.name.filter(|n| !n.is_empty()) {
                             entry.1 = name.clone();
                             name_for_event = Some(name);
                         }

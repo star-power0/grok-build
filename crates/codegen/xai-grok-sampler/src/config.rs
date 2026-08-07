@@ -111,6 +111,13 @@ pub struct SamplerConfig {
     #[serde(default)]
     pub supports_backend_search: bool,
 
+    /// Whether the target model accepts image content (multimodal). When
+    /// false, the serializers drop image parts (user images and tool-result
+    /// images) so a non-vision endpoint never receives an `image_url`/image
+    /// content variant it rejects. Defaults to true.
+    #[serde(default = "default_true")]
+    pub supports_vision: bool,
+
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     #[serde(default)]
     pub compactions_remaining: Option<CompactionsRemaining>,
@@ -163,12 +170,18 @@ impl Default for SamplerConfig {
             attribution_callback: None,
             bearer_resolver: None,
             supports_backend_search: false,
+            supports_vision: true,
             compactions_remaining: None,
             compaction_at_tokens: None,
             doom_loop_recovery: None,
             header_injector: None,
         }
     }
+}
+
+/// Serde default: multimodal is the norm, so vision-support defaults to true.
+fn default_true() -> bool {
+    true
 }
 
 /// Cheap sync read of the current bearer for [`SamplerConfig::bearer_resolver`].

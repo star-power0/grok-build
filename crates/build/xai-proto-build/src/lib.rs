@@ -116,12 +116,29 @@ impl XaiProtoBuilder {
             );
         }
 
+        // protoc `--dependency_out` needs a real file path on Windows
+        // (`/dev/stdout` is a Unix-ism); use a temp file and read it back.
+        // `--descriptor_set_out` maps to the Windows null device `NUL`.
+        let dep_temp_dir = tempfile::tempdir().context("failed to create temp dir for protoc")?;
+        let mut proto_index = 0usize;
+
         // Can only process one input file when using --dependency_out=FILE.
         for proto in protos {
             let mut command = Command::new(protoc.unwrap_or(Path::new("protoc")));
-            command
-                .arg("--dependency_out=/dev/stdout")
-                .arg("--descriptor_set_out=/dev/null");
+            let dep_path = dep_temp_dir.path().join(format!("deps-{proto_index}.txt"));
+            proto_index += 1;
+            #[cfg(windows)]
+            {
+                command
+                    .arg(format!("--dependency_out={}", dep_path.display()))
+                    .arg("--descriptor_set_out=NUL");
+            }
+            #[cfg(not(windows))]
+            {
+                command
+                    .arg("--dependency_out=/dev/stdout")
+                    .arg("--descriptor_set_out=/dev/null");
+            }
 
             // Add protoc's well-known types include directory first (if found).
             // This is needed for Bazel sandboxed builds where protoc and its
@@ -147,14 +164,21 @@ impl XaiProtoBuilder {
                 return Err(anyhow::anyhow!("protoc command failed"));
             }
 
-            let output =
+            #[cfg(windows)]
+            let dep_output =
+                fs::read_to_string(&dep_path).context("failed to read protoc deps file")?;
+            #[cfg(not(windows))]
+            let dep_output =
                 String::from_utf8(output.stdout).context("protoc command output not UTF-8")?;
 
-            let mut lines = output.lines();
+            let mut lines = dep_output.lines();
             let first_line = lines.next().context("protoc command output is empty")?;
+            #[cfg(windows)]
+            let prefix = "NUL:";
+            #[cfg(not(windows))]
             let prefix = "/dev/null:";
             let rem = first_line.strip_prefix(prefix).with_context(|| {
-                format!("protoc command output must start with /dev/null: {output:?}")
+                format!("protoc command output must start with {prefix:?}")
             })?;
             for line in iter::once(rem).chain(lines) {
                 let line = line.trim();

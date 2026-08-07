@@ -97,12 +97,12 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let content_parts_to_anthropic_blocks = |parts: &[ContentPart]| -> Vec<ContentBlock> {
         parts
             .iter()
-            .map(|part| match part {
-                ContentPart::Text { text } => ContentBlock::Text {
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(ContentBlock::Text {
                     text: text.as_ref().to_owned(),
                     cache_control: None,
-                },
-                ContentPart::Image { url } => {
+                }),
+                ContentPart::Image { url } if req.supports_vision => {
                     if url.starts_with("data:") {
                         if let Some((header, data)) = url.split_once(',') {
                             let media_type = header
@@ -110,35 +110,38 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                 .and_then(|h| h.strip_suffix(";base64"))
                                 .unwrap_or("image/png")
                                 .to_string();
-                            ContentBlock::Image {
+                            Some(ContentBlock::Image {
                                 source: ImageSource::Base64 {
                                     media_type,
                                     data: data.to_string(),
                                 },
                                 cache_control: None,
-                            }
+                            })
                         } else {
                             // Malformed data URI, treat as text
-                            ContentBlock::Text {
+                            Some(ContentBlock::Text {
                                 text: format!("[invalid image: {}]", url),
                                 cache_control: None,
-                            }
+                            })
                         }
                     } else if url.starts_with("http://") || url.starts_with("https://") {
-                        ContentBlock::Image {
+                        Some(ContentBlock::Image {
                             source: ImageSource::Url {
                                 url: url.as_ref().to_owned(),
                             },
                             cache_control: None,
-                        }
+                        })
                     } else {
                         // Unknown format, treat as text
-                        ContentBlock::Text {
+                        Some(ContentBlock::Text {
                             text: format!("[image: {}]", url),
                             cache_control: None,
-                        }
+                        })
                     }
                 }
+                // Non-vision model: drop image pixels so the endpoint never
+                // receives an image content block it rejects.
+                ContentPart::Image { .. } => None,
             })
             .collect()
     };
@@ -206,7 +209,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             }
             ConversationItem::ToolResult(t) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                let content = if t.images.is_empty() {
+                let content = if t.images.is_empty() || !req.supports_vision {
                     ToolResultContent::Text(t.content.as_ref().to_owned())
                 } else {
                     let mut blocks = vec![ContentBlock::Text {

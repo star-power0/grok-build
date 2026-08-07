@@ -144,6 +144,7 @@ impl ChatStateActor {
             trace,
             prompt_cache_key: None,
             reasoning_effort: self.state.sampling_config.reasoning_effort,
+            supports_vision: self.state.sampling_config.supports_vision,
             json_schema: None,
         }
     }

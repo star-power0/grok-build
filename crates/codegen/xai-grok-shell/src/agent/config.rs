@@ -3795,6 +3795,7 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
                 supports_reasoning_effort: m.supports_reasoning_effort,
                 reasoning_efforts: m.reasoning_efforts,
                 supports_backend_search: m.supports_backend_search,
+                supports_vision: true,
                 compactions_remaining: m.compactions_remaining,
                 compaction_at_tokens: m.compaction_at_tokens,
                 show_model_fingerprint: m.show_model_fingerprint,
@@ -3845,6 +3846,11 @@ pub struct ModelEntryConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub supports_reasoning_effort: bool,
+    /// Whether this model accepts image content (multimodal). Defaults to
+    /// true; set `supports_vision = false` for non-vision endpoints such as
+    /// DeepSeek so image parts are dropped before the request is serialized.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub supports_vision: bool,
     /// Per-model reasoning-effort menu (source of truth). The two legacy fields
     /// above are derived from this list when it is non-empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3981,6 +3987,10 @@ pub struct ConfigModelOverride {
     pub supported_in_api: Option<bool>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub supports_reasoning_effort: Option<bool>,
+    /// Whether this model accepts image content. `Some(false)` drops image
+    /// parts from requests to this model (e.g. DeepSeek); `None` inherits
+    /// the base entry's value (default true).
+    pub supports_vision: Option<bool>,
     pub reasoning_efforts: Vec<ReasoningEffortOption>,
     pub supports_backend_search: Option<bool>,
     /// Aliases must be registered in `config_model_override_parse::ALIASES`;
@@ -4065,6 +4075,9 @@ impl ConfigModelOverride {
             && matches!(entry.info.api_backend, ApiBackend::Messages)
         {
             entry.info.supports_reasoning_effort = true;
+        }
+        if let Some(v) = self.supports_vision {
+            entry.info.supports_vision = v;
         }
         if !self.reasoning_efforts.is_empty() {
             entry.info.reasoning_efforts = self.reasoning_efforts.clone();
@@ -4163,6 +4176,10 @@ pub struct ModelInfo {
     /// Per-model reasoning-effort menu (source of truth); legacy fields derived from it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffortOption>,
+    /// Whether the model accepts image content (multimodal). Defaults to
+    /// true; the serializers drop image parts when false.
+    #[serde(default = "default_true")]
+    pub supports_vision: bool,
     pub supports_backend_search: bool,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
     pub compactions_remaining: Option<CompactionsRemaining>,
@@ -4209,6 +4226,7 @@ impl ModelInfo {
             reasoning_effort: None,
             supports_reasoning_effort: false,
             reasoning_efforts: Vec::new(),
+            supports_vision: true,
             supports_backend_search: false,
             compactions_remaining: None,
             compaction_at_tokens: None,
@@ -4246,6 +4264,7 @@ impl ModelInfo {
             reasoning_effort: entry.reasoning_effort,
             supports_reasoning_effort: entry.supports_reasoning_effort,
             reasoning_efforts: entry.reasoning_efforts.clone(),
+            supports_vision: entry.supports_vision,
             supports_backend_search: entry.supports_backend_search,
             compactions_remaining: entry.compactions_remaining,
             compaction_at_tokens: entry.compaction_at_tokens,
@@ -4358,6 +4377,9 @@ fn is_false(v: &bool) -> bool {
     !v
 }
 fn default_true() -> bool {
+    true
+}
+fn is_true(_: &bool) -> bool {
     true
 }
 /// Codebase indexing setting for `[features] codebase_indexing`.
@@ -4998,6 +5020,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 reasoning_effort: None,
                 supports_reasoning_effort: false,
                 reasoning_efforts: Vec::new(),
+                supports_vision: true,
                 supports_backend_search: false,
                 compactions_remaining: None,
                 compaction_at_tokens: None,
@@ -5137,6 +5160,7 @@ pub(crate) fn sampling_config_for_model(
         attribution_callback: None,
         bearer_resolver: None,
         supports_backend_search: info.supports_backend_search,
+        supports_vision: info.supports_vision,
         compactions_remaining: info.compactions_remaining,
         compaction_at_tokens: info.compaction_at_tokens,
         doom_loop_recovery: None,
@@ -5211,6 +5235,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             reasoning_effort: None,
             supports_reasoning_effort: false,
             reasoning_efforts: Vec::new(),
+            supports_vision: true,
             supports_backend_search: false,
             compactions_remaining: None,
             compaction_at_tokens: None,
@@ -6428,6 +6453,7 @@ reasoning_effort = "low"
                 reasoning_effort: None,
                 supports_reasoning_effort: false,
                 reasoning_efforts: Vec::new(),
+                supports_vision: true,
                 supports_backend_search: false,
                 compactions_remaining: None,
                 compaction_at_tokens: None,
@@ -7453,6 +7479,7 @@ reasoning_effort = "low"
             reasoning_effort: None,
             supports_reasoning_effort: false,
             reasoning_efforts: Vec::new(),
+            supports_vision: true,
             supports_backend_search: false,
             compactions_remaining: None,
             compaction_at_tokens: None,
@@ -7612,6 +7639,7 @@ reasoning_effort = "low"
             reasoning_effort: None,
             supports_reasoning_effort: false,
             reasoning_efforts: Vec::new(),
+            supports_vision: true,
             supports_backend_search: false,
             compactions_remaining: None,
             compaction_at_tokens: None,
@@ -8063,6 +8091,7 @@ reasoning_effort = "low"
             reasoning_effort: None,
             supports_reasoning_effort: false,
             reasoning_efforts: Vec::new(),
+            supports_vision: true,
             supports_backend_search: false,
             compactions_remaining: None,
             compaction_at_tokens: None,
@@ -11877,6 +11906,7 @@ default = "grok-4.5"
                 reasoning_effort: None,
                 supports_reasoning_effort: false,
                 reasoning_efforts: Vec::new(),
+                supports_vision: true,
                 supports_backend_search: false,
                 compactions_remaining: None,
                 compaction_at_tokens: None,

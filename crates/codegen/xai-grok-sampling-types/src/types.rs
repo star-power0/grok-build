@@ -1041,6 +1041,10 @@ impl ApiBackend {
     }
 }
 
+fn default_supports_vision() -> bool {
+    true
+}
+
 /// Sampling client configuration (API key excluded — that stays in the client).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SamplingConfig {
@@ -1071,6 +1075,11 @@ pub struct SamplingConfig {
     /// API request body so the upstream emits per-chunk argument deltas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_tool_calls: Option<bool>,
+    /// When true, the model supports image (vision) content. When false,
+    /// image content parts are stripped before serialization (e.g. deepseek
+    /// chat_completions rejects non-text content blocks).
+    #[serde(default = "default_supports_vision")]
+    pub supports_vision: bool,
 }
 
 // ============ Responses API wrapper ============

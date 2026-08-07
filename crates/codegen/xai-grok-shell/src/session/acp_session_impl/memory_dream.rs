@@ -646,12 +646,19 @@ impl SessionActor {
 
     /// Capture the flush inputs before compaction mutates conversation history.
     pub(super) async fn snapshot_memory_flush_state(&self) -> MemoryFlushSnapshot {
+        let supports_vision = self
+            .chat_state_handle
+            .get_sampling_config()
+            .await
+            .map(|c| c.supports_vision)
+            .unwrap_or(true);
         let (counts, conversation) = tokio::join!(
             self.chat_state_handle.get_conversation_counts(),
             self.chat_state_handle.get_conversation(),
         );
         let chat_history = crate::sampling::conversation_to_chat_messages(
             xai_chat_state::compaction_utils::prepare_conversation_for_summarization(conversation),
+            supports_vision,
         );
         MemoryFlushSnapshot {
             counts,
