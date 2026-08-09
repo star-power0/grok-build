@@ -1,3 +1,36 @@
+# Grok Build 兼容性修复版
+
+> 非官方 Apache-2.0 兼容性 fork。面向会返回非标准或稀疏 OpenAI 兼容流式协议的第三方中转站。
+
+配套 GUI：[star-power0/grok-app](https://github.com/star-power0/grok-app)
+
+下载：请前往 [Releases](https://github.com/star-power0/grok-build/releases) 获取 Windows x64 二进制包。配套 GUI 的下载地址见 [Grok App Releases](https://github.com/star-power0/grok-app/releases)。
+
+## 本 fork 做了什么
+
+本 fork 基于上游 `xai-org/grok-build`，上游 revision 记录在 `SOURCE_REV`。完整中文改动、适用范围、安装步骤和许可边界见 [FORK_CHANGES.md](./FORK_CHANGES.md)。
+
+已包含的兼容修复：
+
+- Responses 稀疏 SSE 帧：对任意自定义站点/模型的已证实缺失字段做回退补齐；VC 的 `deepseek-v4-flash` 只是首个实测样本，不是唯一适用对象。
+- 非标准 Responses `ping` 心跳。
+- Chat Completions 流式空 `finish_reason`。
+- OpenAI Chat Completions / Responses 后端不接受工具结果图片块导致的 Agent 崩溃；“射”站点只是实测样本，修复按后端通用生效。
+
+正常标准协议帧仍优先走上游原有严格解析逻辑。
+
+## 安装到 Grok App
+
+1. 在本仓库 Releases 下载并解压 Windows 包；
+2. 在 Grok App 设置中，将 CLI 路径指向解压目录中的 `grok.exe`；
+3. 按原有方式添加自定义站点和模型。
+
+## 上游说明
+
+以下内容是 `xai-org/grok-build` 的上游 README，保留以便查阅上游构建、架构和许可信息。修改说明请优先阅读上方链接的 [FORK_CHANGES.md](./FORK_CHANGES.md)。
+
+---
+
 <div align="center">
 
 <h1>
