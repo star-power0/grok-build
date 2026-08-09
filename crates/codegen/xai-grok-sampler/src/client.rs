@@ -99,6 +99,85 @@ impl GrokRequestHeaders<'_> {
 /// `ResponseUsage` unchanged so billing telemetry stays correct. When
 /// the API doesn't emit `context_details` (older deployments) `total_tokens`
 /// passes through unchanged.
+fn is_responses_ping(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|value| value.get("type").and_then(|kind| kind.as_str()).map(str::to_owned))
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("ping"))
+}
+
+/// Backfill required-but-missing fields on a Responses API SSE frame so
+/// `async_openai`'s strict `Response`/event deserialization can proceed.
+///
+/// Observed in the wild: a Responses-passthrough gateway (deepseek-v4-flash
+/// behind a custom station) emits `response.created` snapshots that omit the
+/// top-level `sequence_number` and `Response::created_at`, carrying only
+/// id/object/model/status/output. We never consume those lifecycle snapshots —
+/// the stream layer only reads `output` / `usage` / `status` / `error` /
+/// `metadata` from terminal events — so neutral defaults are safe. Strict
+/// parsing always runs first; this only rescues frames that would otherwise
+/// abort the whole prompt with `-32603 serialization error`.
+fn patch_response_event_defaults(value: &mut serde_json::Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    obj.entry("sequence_number")
+        .or_insert_with(|| serde_json::Value::from(0u64));
+    if let Some(resp) = obj.get_mut("response").and_then(|v| v.as_object_mut()) {
+        resp.entry("created_at")
+            .or_insert_with(|| serde_json::Value::from(0u64));
+        resp.entry("id").or_insert_with(|| serde_json::Value::from(""));
+        resp.entry("model")
+            .or_insert_with(|| serde_json::Value::from(""));
+        resp.entry("object")
+            .or_insert_with(|| serde_json::Value::from("response"));
+        resp.entry("status")
+            .or_insert_with(|| serde_json::Value::from("in_progress"));
+        resp.entry("output").or_insert_with(|| {
+            serde_json::Value::from(Vec::<serde_json::Value>::new())
+        });
+        if let Some(usage) = resp.get_mut("usage").and_then(|v| v.as_object_mut()) {
+            usage.entry("input_tokens_details").or_insert_with(|| {
+                serde_json::json!({ "cached_tokens": 0 })
+            });
+            usage.entry("output_tokens_details").or_insert_with(|| {
+                serde_json::json!({ "reasoning_tokens": 0 })
+            });
+        }
+    }
+    patch_output_text_annotations(value);
+}
+
+/// Recursively backfill `annotations: []` on any `{"type":"output_text",…}`
+/// object. Some Responses-passthrough gateways (same family as the partial
+/// `response.created` snapshot) also emit output frames whose
+/// `OutputTextContent.annotations` is omitted. async_openai requires it, so
+/// strict deserialization aborts the prompt with `-32603 serialization
+/// error`. `annotations` is only a citation list we never consume for
+/// streaming text, so an empty backfill is safe. This covers
+/// `response.output_item.added` items, `response.output` array entries in
+/// terminal events, etc.
+fn patch_output_text_annotations(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                map.entry("annotations").or_insert_with(|| {
+                    serde_json::Value::from(Vec::<serde_json::Value>::new())
+                });
+            }
+            for v in map.values_mut() {
+                patch_output_text_annotations(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                patch_output_text_annotations(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn deserialize_response_event(data: &str) -> Result<rs::ResponseStreamEvent> {
     let mut event = match serde_json::from_str::<rs::ResponseStreamEvent>(data) {
         Ok(event) => event,
@@ -115,6 +194,11 @@ fn deserialize_response_event(data: &str) -> Result<rs::ResponseStreamEvent> {
                 {
                     tools.retain(|t| serde_json::from_value::<rs::Tool>(t.clone()).is_ok());
                 }
+                // Some gateways emit partial response snapshots (missing
+                // `created_at`, `sequence_number`, …). Backfill neutral
+                // defaults so strict parsing can proceed instead of killing
+                // the prompt with -32603.
+                patch_response_event_defaults(&mut value);
                 if let Ok(mut event) = serde_json::from_value::<rs::ResponseStreamEvent>(value) {
                     apply_terminal_event_overrides(&mut event, data);
                     return Ok(event);
@@ -1489,7 +1573,7 @@ impl SamplingClient {
                             Some(collector) => collector.absorb(&event.event, data),
                             None => is_check_event(&event.event, data),
                         };
-                        if swallow {
+                        if swallow || is_responses_ping(data) {
                             Some(None)
                         } else if let Some(stream_error) = try_parse_stream_error(data) {
                             Some(Some(Err(stream_error)))
@@ -2148,6 +2232,7 @@ mod tests {
             attribution_callback: None,
             bearer_resolver: None,
             supports_backend_search: false,
+            supports_vision: false,
             compactions_remaining: None,
             compaction_at_tokens: None,
             doom_loop_recovery: None,
@@ -2818,6 +2903,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn responses_ping_is_ignored_without_matching_other_events() {
+        assert!(is_responses_ping(r#"{"type":"ping","cost":"0"}"#));
+        assert!(is_responses_ping(r#"{"type":"PING"}"#));
+        assert!(!is_responses_ping(r#"{"type":"response.completed"}"#));
+        assert!(!is_responses_ping(r#"{"type":"response.error"}"#));
+        assert!(!is_responses_ping("not json"));
+    }
+
     /// `response.completed` carrying
     /// `usage.context_details.{input_tokens, output_tokens}` rewrites
     /// `usage.total_tokens` in place to the live context length
@@ -2993,5 +3087,81 @@ mod tests {
             event,
             rs::ResponseStreamEvent::ResponseOutputTextDelta(_)
         ));
+    }
+
+    #[test]
+    fn deserialize_response_event_partial_response_snapshot_parses() {
+        // Regression: a Responses-passthrough gateway (deepseek-v4-flash behind
+        // a custom station) sends `response.created` with a partial `response`
+        // snapshot — no top-level `sequence_number`, no `Response::created_at`.
+        // Previously this aborted the whole prompt with -32603 serialization
+        // error. We never read those lifecycle snapshots (only output/usage/
+        // status/error/metadata from terminal events), so the backfill is safe.
+        let sse = r#"{"type":"response.created","response":{"id":"5e377113-497b-4b40-8bb1-b7ec296e250e","object":"response","model":"deepseek-v4-flash","status":"in_progress","output":[]}}"#;
+        let event = deserialize_response_event(sse).expect("partial snapshot parses");
+        let rs::ResponseStreamEvent::ResponseCreated(e) = event else {
+            panic!("expected ResponseCreated");
+        };
+        assert_eq!(e.response.model, "deepseek-v4-flash");
+        assert_eq!(e.response.status, rs::Status::InProgress);
+        assert!(e.response.output.is_empty());
+    }
+
+    #[test]
+    fn deserialize_response_event_completed_backfills_annotations() {
+        // Regression: vc also omits annotations in the terminal response's
+        // output items. This is a real response.completed shape, shortened to
+        // the fields relevant to deserialization.
+        let sse = r#"{"type":"response.completed","response":{"id":"resp-1","object":"response","model":"deepseek-v4-flash","status":"completed","output":[{"type":"reasoning","id":"reason-1","status":"completed","summary":[{"type":"summary_text","text":"brief"}]},{"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":"hello"}],"status":"completed"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2,"input_tokens_details":{"cached_tokens":0}}},"sequence_number":1}"#;
+        let mut patched: serde_json::Value = serde_json::from_str(sse).expect("valid json");
+        patch_response_event_defaults(&mut patched);
+        assert_eq!(
+            patched.pointer("/response/output/1/content/0/annotations"),
+            Some(&serde_json::json!([])),
+        );
+        let direct = serde_json::from_value::<rs::ResponseStreamEvent>(patched)
+            .expect("patched completed response parses directly");
+        let rs::ResponseStreamEvent::ResponseCompleted(e) = direct else {
+            panic!("expected ResponseCompleted");
+        };
+        let rs::OutputItem::Message(message) = &e.response.output[1] else {
+            panic!("expected message output");
+        };
+        let rs::OutputMessageContent::OutputText(text) = &message.content[0] else {
+            panic!("expected output text");
+        };
+        assert_eq!(text.text, "hello");
+        assert!(text.annotations.is_empty());
+    }
+
+    #[test]
+    fn deserialize_response_event_output_item_added_backfills_annotations() {
+        // Regression: the same passthrough gateway that sends partial
+        // `response.created` snapshots also omits `annotations` on output
+        // frames — `response.output_item.added` carries an OutputMessage
+        // whose `content[0]` is `{"text":"","type":"output_text"}` with no
+        // `annotations`. async_openai's OutputTextContent requires it, so
+        // strict parsing aborts the prompt with `-32603 missing field
+        // `annotations``. An empty annotation list is safe — we never
+        // consume citations, only the text.
+        let sse = r#"{"item":{"content":[{"text":"","type":"output_text"}],"id":"item_ed4c49602f0f0a810615f7c3","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":55,"type":"response.output_item.added"}"#;
+        let event = deserialize_response_event(sse).expect("output item added parses");
+        let rs::ResponseStreamEvent::ResponseOutputItemAdded(e) = event else {
+            panic!("expected ResponseOutputItemAdded");
+        };
+        assert_eq!(e.sequence_number, 55);
+        assert_eq!(e.output_index, 1);
+        match e.item {
+            rs::OutputItem::Message(msg) => {
+                assert_eq!(msg.role, rs::AssistantRole::Assistant);
+                assert_eq!(msg.content.len(), 1);
+                let rs::OutputMessageContent::OutputText(t) = &msg.content[0] else {
+                    panic!("expected OutputText content");
+                };
+                assert_eq!(t.text, "");
+                assert!(t.annotations.is_empty());
+            }
+            other => panic!("expected Message item, got {other:?}"),
+        }
     }
 }

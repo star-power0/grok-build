@@ -473,7 +473,11 @@ pub struct ChatCompletionResponse {
 pub struct ChatChoice {
     pub index: u32,
     pub message: ChatResponseMessage,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_helpers::empty_string_as_none_value"
+    )]
     pub finish_reason: Option<FinishReason>,
 }
 
@@ -590,7 +594,11 @@ pub struct ChatCompletionChunk {
 pub struct ChatChunkChoice {
     pub index: u32,
     pub delta: ChatChunkDelta,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_helpers::empty_string_as_none_value"
+    )]
     pub finish_reason: Option<FinishReason>,
 }
 
@@ -1225,6 +1233,53 @@ impl From<crate::messages::MessagesRequest> for MessagesRequestWrapper {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chat_finish_reason_empty_string_is_treated_as_missing() {
+        let chunk: ChatCompletionChunk = serde_json::from_value(json!({
+            "id": "chunk",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "model",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "partial"},
+                "finish_reason": ""
+            }]
+        }))
+        .unwrap();
+        assert_eq!(chunk.choices[0].finish_reason, None);
+
+        let response: ChatCompletionResponse = serde_json::from_value(json!({
+            "id": "response",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "done"},
+                "finish_reason": ""
+            }]
+        }))
+        .unwrap();
+        assert_eq!(response.choices[0].finish_reason, None);
+    }
+
+    #[test]
+    fn chat_finish_reason_unknown_value_still_fails() {
+        let result = serde_json::from_value::<ChatCompletionChunk>(json!({
+            "id": "chunk",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "model",
+            "choices": [{
+                "index": 0,
+                "delta": {"content": "partial"},
+                "finish_reason": "unexpected"
+            }]
+        }));
+        assert!(result.is_err());
+    }
 
     #[test]
     fn reasoning_effort_serde_lowercase_round_trip() {

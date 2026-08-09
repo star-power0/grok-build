@@ -6,3 +6,6 @@
 /bin/protoc.exe
 /bin/protoc.dotslash.bak
 /include/
+
+# Windows reserved-device artifacts accidentally created by shell redirection.
+**/NUL
