@@ -1,6 +1,44 @@
 //! Messages API wire format.
 
 use super::*;
+use crate::messages::ContentBlock;
+
+/// Resolve an opaque attachment part back to a Messages block.
+///
+/// When `provider` matches `Messages`, the wire object is replayed verbatim
+/// (e.g. Anthropic's `document`, server-tool blocks, or future content types).
+/// Otherwise a text block marker is substituted so the user knows an attachment
+/// was present but incompatible, rather than silently dropping it or sending a
+/// malformed request.
+/// Takes no vision flag: the gate applies to `ContentPart::Image`, whose pixels
+/// this build can identify. An opaque part's payload is unexamined, so there is
+/// nothing here to gate on — suppressing it by model capability would drop
+/// non-image attachments like `document` for the wrong reason.
+fn opaque_messages_block(provider: OpaqueProvider, wire: &serde_json::Value) -> ContentBlock {
+    if provider == OpaqueProvider::Messages {
+        // Replay verbatim. If the original was valid JSON for this format,
+        // it deserializes into the catch-all and re-serializes unchanged.
+        match serde_json::from_value::<ContentBlock>(wire.clone()) {
+            Ok(block) => block,
+            Err(_) => ContentBlock::Text {
+                text: format!("[attachment: malformed wire JSON]"),
+                cache_control: None,
+            },
+        }
+    } else {
+        // Cross-protocol: emit a visible marker rather than letting the request
+        // fail or the part vanish.
+        let type_hint = wire
+            .as_object()
+            .and_then(|m| m.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unknown>");
+        ContentBlock::Text {
+            text: format!("[attachment: {type_hint} from {provider:?} backend]"),
+            cache_control: None,
+        }
+    }
+}
 
 /// Marks the last block that can carry one, scanning back past `Thinking`,
 /// which the API rejects a breakpoint on.
@@ -15,7 +53,12 @@ fn mark_message_cache_breakpoint(msg: &mut crate::messages::Message) -> bool {
                     | ContentBlock::ToolResult { cache_control, .. }
                     | ContentBlock::Image { cache_control, .. }
                     | ContentBlock::ToolUse { cache_control, .. } => cache_control,
-                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {
+                    // Reasoning blocks reject a breakpoint. An unmodeled block's
+                    // cache semantics are unknown, so skip it rather than risk a
+                    // rejected request by guessing.
+                    ContentBlock::Thinking { .. }
+                    | ContentBlock::RedactedThinking { .. }
+                    | ContentBlock::Unknown(_) => {
                         continue;
                     }
                 };
@@ -142,6 +185,12 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 // Non-vision model: drop image pixels so the endpoint never
                 // receives an image content block it rejects.
                 ContentPart::Image { .. } => None,
+                // Replay a provider-specific part only when it belongs to this wire
+                // format. Otherwise substitute a visible marker rather than failing
+                // the request or silently dropping the attachment.
+                ContentPart::Opaque { provider, wire } => {
+                    Some(opaque_messages_block(*provider, wire))
+                }
             })
             .collect()
     };

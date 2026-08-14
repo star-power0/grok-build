@@ -154,7 +154,14 @@ pub(crate) fn stream_responses_tracked<'a>(
         let mut chunk_index: u64 = 0;
         let mut message_chunk_count: u64 = 0;
         let mut first_token_emitted = false;
+        // Both detailed reasoning and summary deltas are needed when a sparse
+        // terminal frame omits the corresponding `output` item.
         let mut reasoning_acc = String::new();
+        // Refusal text is visible model output, not a liveness marker. Preserve
+        // it through the final response even when a relay's terminal response is
+        // sparse and contains no refusal content block.
+        let mut refusal_acc = String::new();
+        let mut saw_refusal = false;
         let mut last_content_chunk_at = Instant::now();
 
         // Maps Responses API `output_index` to our tool-only `tool_index`.
@@ -162,6 +169,18 @@ pub(crate) fn stream_responses_tracked<'a>(
         // later `ResponseFunctionCallArgumentsDelta` events
         // look up `output_index` here to find the matching `tool_index`.
         let mut output_to_tool_index: BTreeMap<u32, u32> = BTreeMap::new();
+        // A few relays violate the normal item-added → args-delta ordering.
+        // Keep raw argument fragments until their FunctionCall metadata arrives;
+        // emitting a ToolCallDelta only after id/name is known prevents an
+        // unowned fragment from being mistaken for an executable tool call.
+        // The API's arguments.done frame repeats the complete argument value,
+        // so retain the forwarded prefix to emit only an unobserved suffix.
+        #[derive(Default)]
+        struct FunctionArguments {
+            pending: Vec<String>,
+            forwarded: String,
+        }
+        let mut function_args: BTreeMap<u32, FunctionArguments> = BTreeMap::new();
         let mut next_tool_index: u32 = 0;
 
         let mut stream = raw_stream;
@@ -241,6 +260,36 @@ pub(crate) fn stream_responses_tracked<'a>(
                     }
                 }
 
+                ResponseStreamEvent::ResponseRefusalDelta(refusal_event) => {
+                    let delta = refusal_event.delta;
+                    if !delta.is_empty() {
+                        saw_refusal = true;
+                        refusal_acc.push_str(&delta);
+                        if !first_token_emitted {
+                            first_token_emitted = true;
+                            yield SamplingEvent::FirstToken {
+                                request_id: request_id.clone(),
+                            };
+                        }
+                        chunk_index += 1;
+                        yield SamplingEvent::ChannelToken {
+                            request_id: request_id.clone(),
+                            channel: SamplingChannel::Text,
+                            text: delta,
+                            chunk_index,
+                        };
+                    }
+                }
+
+                ResponseStreamEvent::ResponseRefusalDone(refusal_event) => {
+                    if !refusal_event.refusal.is_empty() {
+                        saw_refusal = true;
+                        if refusal_acc.is_empty() {
+                            refusal_acc.push_str(&refusal_event.refusal);
+                        }
+                    }
+                }
+
                 ResponseStreamEvent::ResponseReasoningSummaryTextDelta(summary_event) => {
                     let delta = summary_event.delta;
                     if !delta.is_empty() {
@@ -251,6 +300,7 @@ pub(crate) fn stream_responses_tracked<'a>(
                             };
                         }
                         chunk_index += 1;
+                        reasoning_acc.push_str(&delta);
                         yield SamplingEvent::ChannelToken {
                             request_id: request_id.clone(),
                             channel: SamplingChannel::Reasoning,
@@ -288,31 +338,112 @@ pub(crate) fn stream_responses_tracked<'a>(
                         next_tool_index += 1;
                         output_to_tool_index.insert(added_event.output_index, tool_index);
 
+                        let call_id = fc.call_id;
+                        let name = fc.name;
                         yield SamplingEvent::ToolCallDelta {
                             request_id: request_id.clone(),
                             tool_index,
-                            id: Some(fc.call_id),
-                            name: Some(fc.name),
+                            id: Some(call_id),
+                            name: Some(name),
                             arguments_delta: None,
                         };
+                        if let Some(state) = function_args.get_mut(&added_event.output_index) {
+                            let pending = std::mem::take(&mut state.pending);
+                            for arguments_delta in pending {
+                                if !arguments_delta.is_empty() {
+                                    state.forwarded.push_str(&arguments_delta);
+                                    yield SamplingEvent::ToolCallDelta {
+                                        request_id: request_id.clone(),
+                                        tool_index,
+                                        id: None,
+                                        name: None,
+                                        arguments_delta: Some(arguments_delta),
+                                    };
+                                }
+                            }
+                        }
                     }
                 }
 
                 // Continuation chunk for a streaming FunctionCall's args.
-                // Drop silently if no preceding OutputItemAdded mapped.
+                // Buffer when a relay sends this before OutputItemAdded; replay
+                // once the call has an owner and stable id/name.
                 ResponseStreamEvent::ResponseFunctionCallArgumentsDelta(args_event) => {
                     let delta = args_event.delta;
-                    if !delta.is_empty()
-                        && let Some(&tool_index) =
-                            output_to_tool_index.get(&args_event.output_index)
-                    {
-                        yield SamplingEvent::ToolCallDelta {
-                            request_id: request_id.clone(),
-                            tool_index,
-                            id: None,
-                            name: None,
-                            arguments_delta: Some(delta),
+                    if !delta.is_empty() {
+                        if let Some(&tool_index) = output_to_tool_index.get(&args_event.output_index) {
+                            function_args
+                                .entry(args_event.output_index)
+                                .or_default()
+                                .forwarded
+                                .push_str(&delta);
+                            yield SamplingEvent::ToolCallDelta {
+                                request_id: request_id.clone(),
+                                tool_index,
+                                id: None,
+                                name: None,
+                                arguments_delta: Some(delta),
+                            };
+                        } else {
+                            function_args
+                                .entry(args_event.output_index)
+                                .or_default()
+                                .pending
+                                .push(delta);
+                        }
+                    }
+                }
+
+                // FunctionCall arguments.done carries the complete argument
+                // value. It may arrive before item-added, or after one or more
+                // delta frames. Preserve it in the former case, and in the
+                // latter emit only the suffix not already forwarded as deltas.
+                ResponseStreamEvent::ResponseFunctionCallArgumentsDone(args_event) => {
+                    let arguments = args_event.arguments;
+                    if !arguments.is_empty() {
+                        let tool_index = output_to_tool_index
+                            .get(&args_event.output_index)
+                            .copied();
+                        let suffix = {
+                            let state = function_args.entry(args_event.output_index).or_default();
+                            let prefix = match tool_index {
+                                Some(_) => state.forwarded.clone(),
+                                None => state.pending.concat(),
+                            };
+                            arguments.strip_prefix(&prefix).map(str::to_string)
                         };
+
+                        let Some(suffix) = suffix else {
+                            let err = SamplingError::Api {
+                                status: reqwest::StatusCode::BAD_GATEWAY,
+                                message: "Responses function_call_arguments.done conflicted with previously streamed arguments".to_string(),
+                                model_metadata: None,
+                                retry_after_secs: None,
+                                should_retry: None,
+                            };
+                            yield SamplingEvent::Failed {
+                                request_id: request_id.clone(),
+                                error: SamplingErrorInfo::from(&err),
+                            };
+                            return;
+                        };
+
+                        let state = function_args.entry(args_event.output_index).or_default();
+                        if tool_index.is_some() {
+                            state.forwarded.push_str(&suffix);
+                        } else if !suffix.is_empty() {
+                            state.pending.push(suffix.clone());
+                        }
+
+                        if let (Some(tool_index), false) = (tool_index, suffix.is_empty()) {
+                            yield SamplingEvent::ToolCallDelta {
+                                request_id: request_id.clone(),
+                                tool_index,
+                                id: None,
+                                name: None,
+                                arguments_delta: Some(suffix),
+                            };
+                        }
                     }
                 }
 
@@ -441,7 +572,44 @@ pub(crate) fn stream_responses_tracked<'a>(
                                 result,
                             };
                         }
-                        _ => {}
+                        // Message / FunctionCall / Reasoning are already
+                        // streamed through their own delta events; re-emitting
+                        // them here would duplicate the turn.
+                        rs::OutputItem::Message(_)
+                        | rs::OutputItem::FunctionCall(_)
+                        | rs::OutputItem::Reasoning(_) => {}
+                        // Every other backend item completed server-side. It is
+                        // preserved on the final response by
+                        // `response_to_conversation_items`, but the live UI also
+                        // needs to know it finished — an image generation call
+                        // in particular is invisible until its result lands.
+                        other => {
+                            let (call_id, name) = match serde_json::to_value(other) {
+                                Ok(serde_json::Value::Object(map)) => {
+                                    let call_id = map
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                    let name = map
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("backend_tool")
+                                        .to_owned();
+                                    (call_id, name)
+                                }
+                                Ok(_) | Err(_) => (String::new(), "backend_tool".to_owned()),
+                            };
+                            // The payload rides the final response, not this
+                            // event: a base64 image would bloat every event
+                            // subscriber for no benefit.
+                            yield SamplingEvent::BackendToolCallCompleted {
+                                request_id: request_id.clone(),
+                                call_id,
+                                name,
+                                result: None,
+                            };
+                        }
                     }
                 }
 
@@ -455,9 +623,130 @@ pub(crate) fn stream_responses_tracked<'a>(
                     };
                 }
 
-                // All other events (intermediate progress, annotations,
-                // image gen, file search, etc.) — no action needed.
-                _ => {}
+                // Image generation streams the picture in slices. Each partial
+                // frame is a complete base64 image, so the last one received is
+                // the best available preview; forward it on the dedicated image
+                // channel instead of discarding it and waiting for the terminal
+                // item. Dropping these was why a generated image only appeared
+                // once the whole response finished, and vanished entirely if the
+                // stream was cut short.
+                ResponseStreamEvent::ResponseImageGenerationCallPartialImage(ev) => {
+                    if !ev.partial_image_b64.is_empty() {
+                        // Reuses the completed event rather than adding a
+                        // progress variant: every consumer already handles this
+                        // shape, and `partial_image_index` distinguishes a
+                        // preview frame from the final image.
+                        yield SamplingEvent::BackendToolCallCompleted {
+                            request_id: request_id.clone(),
+                            call_id: ev.item_id.clone(),
+                            name: "image_generation".to_string(),
+                            result: Some(serde_json::json!({
+                                "partial_image_index": ev.partial_image_index,
+                                "partial_image_b64": ev.partial_image_b64,
+                            })),
+                        };
+                    }
+                }
+                ResponseStreamEvent::ResponseImageGenerationCallInProgress(ev) => {
+                    yield SamplingEvent::BackendToolCallStarted {
+                        request_id: request_id.clone(),
+                        call_id: ev.item_id.clone(),
+                        name: "image_generation".to_string(),
+                    };
+                }
+
+                // MCP tool calls run server-side. Their lifecycle drives the
+                // same started/completed pair as the other backend tools, so a
+                // remote MCP invocation is visible while it runs rather than
+                // appearing only in the final transcript.
+                ResponseStreamEvent::ResponseMCPCallInProgress(ev) => {
+                    yield SamplingEvent::BackendToolCallStarted {
+                        request_id: request_id.clone(),
+                        call_id: ev.item_id.clone(),
+                        name: "mcp_call".to_string(),
+                    };
+                }
+                // The arguments and output ride ResponseOutputItemDone(McpCall);
+                // these frames only mark the transition.
+                ResponseStreamEvent::ResponseMCPCallCompleted(ev) => {
+                    yield SamplingEvent::BackendToolCallCompleted {
+                        request_id: request_id.clone(),
+                        call_id: ev.item_id.clone(),
+                        name: "mcp_call".to_string(),
+                        result: None,
+                    };
+                }
+                // A failed MCP call is not a request failure: the model keeps
+                // going and usually recovers. Report it as completed-with-error
+                // so the turn survives, and let the error text on the done item
+                // carry the detail.
+                ResponseStreamEvent::ResponseMCPCallFailed(ev) => {
+                    yield SamplingEvent::BackendToolCallCompleted {
+                        request_id: request_id.clone(),
+                        call_id: ev.item_id.clone(),
+                        name: "mcp_call".to_string(),
+                        result: Some(serde_json::json!({ "failed": true })),
+                    };
+                }
+                ResponseStreamEvent::ResponseMCPListToolsInProgress(ev) => {
+                    yield SamplingEvent::BackendToolCallStarted {
+                        request_id: request_id.clone(),
+                        call_id: ev.item_id.clone(),
+                        name: "mcp_list_tools".to_string(),
+                    };
+                }
+                ResponseStreamEvent::ResponseMCPListToolsCompleted(ev) => {
+                    yield SamplingEvent::BackendToolCallCompleted {
+                        request_id: request_id.clone(),
+                        call_id: ev.item_id.clone(),
+                        name: "mcp_list_tools".to_string(),
+                        result: None,
+                    };
+                }
+                // Listing failed, so the server has no tools from it. Close the
+                // call rather than leaving it open forever, and mark why.
+                ResponseStreamEvent::ResponseMCPListToolsFailed(ev) => {
+                    yield SamplingEvent::BackendToolCallCompleted {
+                        request_id: request_id.clone(),
+                        call_id: ev.item_id.clone(),
+                        name: "mcp_list_tools".to_string(),
+                        result: Some(serde_json::json!({ "failed": true })),
+                    };
+                }
+
+                // Remaining events are intermediate progress markers whose
+                // payload arrives on a done event this arm already handles:
+                // content-part and reasoning-summary-part boundaries, file
+                // search and image-gen phase transitions, MCP argument deltas,
+                // code-interpreter code deltas, and text annotations. They are
+                // still counted as liveness by
+                // `responses_event_has_meaningful_content`, so ignoring them
+                // here does not weaken the idle timeout.
+                ResponseStreamEvent::ResponseCreated(_)
+                | ResponseStreamEvent::ResponseInProgress(_)
+                | ResponseStreamEvent::ResponseQueued(_)
+                | ResponseStreamEvent::ResponseContentPartAdded(_)
+                | ResponseStreamEvent::ResponseContentPartDone(_)
+                | ResponseStreamEvent::ResponseReasoningSummaryPartAdded(_)
+                | ResponseStreamEvent::ResponseReasoningSummaryPartDone(_)
+                // The finalized text for a part. Not re-emitted: the deltas above
+                // already streamed it, and the authoritative copy is rebuilt from
+                // `ResponseCompleted`'s output items. Yielding it again would
+                // duplicate the visible message.
+                | ResponseStreamEvent::ResponseOutputTextDone(_)
+                | ResponseStreamEvent::ResponseReasoningSummaryTextDone(_)
+                | ResponseStreamEvent::ResponseReasoningTextDone(_)
+                | ResponseStreamEvent::ResponseFileSearchCallInProgress(_)
+                | ResponseStreamEvent::ResponseFileSearchCallSearching(_)
+                | ResponseStreamEvent::ResponseFileSearchCallCompleted(_)
+                | ResponseStreamEvent::ResponseImageGenerationCallGenerating(_)
+                | ResponseStreamEvent::ResponseImageGenerationCallCompleted(_)
+                | ResponseStreamEvent::ResponseMCPCallArgumentsDelta(_)
+                | ResponseStreamEvent::ResponseMCPCallArgumentsDone(_)
+                | ResponseStreamEvent::ResponseCodeInterpreterCallCodeDelta(_)
+                | ResponseStreamEvent::ResponseCodeInterpreterCallCodeDone(_)
+                | ResponseStreamEvent::ResponseCustomToolCallInputDelta(_)
+                | ResponseStreamEvent::ResponseOutputTextAnnotationAdded(_) => {}
             }
 
             if event_has_content {
@@ -527,6 +816,16 @@ pub(crate) fn stream_responses_tracked<'a>(
             .and_then(|s| s.parse::<i64>().ok());
 
         let status = response.status.clone();
+        // `incomplete_details.reason` is the only thing distinguishing "ran out
+        // of output tokens" from "tripped the content filter". Both used to
+        // collapse into `StopReason::Length`, which told the user the wrong
+        // thing and gave retry logic no way to tell a resumable truncation from
+        // a refusal. Keep the server's own label.
+        let incomplete_reason = response
+            .incomplete_details
+            .as_ref()
+            .map(|d| d.reason.clone())
+            .filter(|r| !r.is_empty());
 
         // Convert to ConversationItem(s); patch in accumulated reasoning
         // text as a fallback when the final response lacks `content` /
@@ -534,6 +833,20 @@ pub(crate) fn stream_responses_tracked<'a>(
         // Splice policy lives in `inject_streaming_reasoning_fallback`.
         let mut items = xai_grok_sampling_types::response_to_conversation_items(response);
         xai_grok_sampling_types::inject_streaming_reasoning_fallback(&mut items, reasoning_acc);
+        if saw_refusal && !refusal_acc.is_empty() {
+            // A sparse terminal frame may omit the output message entirely. The
+            // streamed refusal is still the provider's visible final content, so
+            // fill only an empty assistant rather than overwrite real output.
+            if let Some(ConversationItem::Assistant(assistant)) = items
+                .iter_mut()
+                .rev()
+                .find(|item| matches!(item, ConversationItem::Assistant(_)))
+            {
+                if assistant.content.is_empty() {
+                    assistant.content = refusal_acc.into();
+                }
+            }
+        }
 
         let has_tool_calls = items.iter().any(|i| match i {
             ConversationItem::Assistant(a) => !a.tool_calls.is_empty(),
@@ -542,10 +855,21 @@ pub(crate) fn stream_responses_tracked<'a>(
 
         let stop_reason = if has_tool_calls {
             Some(StopReason::ToolCalls)
+        } else if saw_refusal {
+            Some(StopReason::ContentFilter)
         } else {
             match status {
                 Status::Completed => Some(StopReason::Stop),
-                Status::Incomplete => Some(StopReason::Length),
+                // The server names why it stopped. `content_filter` must not be
+                // reported as a token-limit truncation: the two need different
+                // handling, and only one is worth retrying with a larger budget.
+                Status::Incomplete => match incomplete_reason.as_deref() {
+                    Some("content_filter") => Some(StopReason::ContentFilter),
+                    // `max_output_tokens` and any future reason both mean the
+                    // output was cut short; `raw_stop_reason` below carries the
+                    // exact label for anyone who needs to tell them apart.
+                    _ => Some(StopReason::Length),
+                },
                 _ => None,
             }
         };
@@ -577,7 +901,10 @@ pub(crate) fn stream_responses_tracked<'a>(
             doom_loop_signals,
             stop_message: None, // not reported on the Responses API
             message_id: None,   // no provider message id on the Responses API
-            raw_stop_reason: None,
+            // The server's own reason string, kept verbatim next to the mapped
+            // `stop_reason` so a value this build does not special-case is still
+            // visible downstream.
+            raw_stop_reason: incomplete_reason,
             stop_sequence: None,
         };
 
@@ -668,6 +995,16 @@ mod tests {
         })
     }
 
+    fn refusal_done_event(refusal: &str) -> rs::ResponseStreamEvent {
+        rs::ResponseStreamEvent::ResponseRefusalDone(rs_types::ResponseRefusalDoneEvent {
+            sequence_number: 0,
+            item_id: "item-1".into(),
+            output_index: 0,
+            content_index: 0,
+            refusal: refusal.into(),
+        })
+    }
+
     async fn collect(s: impl Stream<Item = SamplingEvent>) -> Vec<SamplingEvent> {
         let mut out = Vec::new();
         let mut s = pin!(s);
@@ -727,6 +1064,141 @@ mod tests {
         match events.last().unwrap() {
             SamplingEvent::Completed { response, .. } => {
                 assert_eq!(response.stop_reason, Some(StopReason::Stop));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_response_keeps_its_server_reason() {
+        let mut response = build_response(rs_types::Status::Incomplete);
+        response.incomplete_details = Some(rs_types::IncompleteDetails {
+            reason: "content_filter".to_owned(),
+        });
+        let incomplete =
+            rs::ResponseStreamEvent::ResponseIncomplete(rs_types::ResponseIncompleteEvent {
+                sequence_number: 0,
+                response,
+            });
+        let raw = stream::iter(vec![Ok(incomplete)]).boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::ContentFilter));
+                assert_eq!(response.raw_stop_reason.as_deref(), Some("content_filter"));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_generation_partial_image_is_forwarded() {
+        let partial = rs::ResponseStreamEvent::ResponseImageGenerationCallPartialImage(
+            rs_types::ResponseImageGenCallPartialImageEvent {
+                sequence_number: 0,
+                output_index: 0,
+                item_id: "img_call_001".to_owned(),
+                partial_image_index: 2,
+                partial_image_b64: "partial-base64-image".to_owned(),
+            },
+        );
+        let raw = stream::iter(vec![Ok(partial), Ok(completed_event())]).boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+
+        let preview = events.iter().find_map(|event| match event {
+            SamplingEvent::BackendToolCallCompleted {
+                call_id,
+                name,
+                result: Some(result),
+                ..
+            } if call_id == "img_call_001" && name == "image_generation" => Some(result),
+            _ => None,
+        });
+        let preview = preview.expect("partial image must reach event consumers");
+        assert_eq!(preview["partial_image_index"], 2);
+        assert_eq!(preview["partial_image_b64"], "partial-base64-image");
+    }
+
+    #[tokio::test]
+    async fn mcp_call_lifecycle_is_forwarded() {
+        let in_progress = rs::ResponseStreamEvent::ResponseMCPCallInProgress(
+            rs_types::ResponseMCPCallInProgressEvent {
+                sequence_number: 0,
+                output_index: 0,
+                item_id: "mcp_call_001".to_owned(),
+            },
+        );
+        let completed = rs::ResponseStreamEvent::ResponseMCPCallCompleted(
+            rs_types::ResponseMCPCallCompletedEvent {
+                sequence_number: 1,
+                output_index: 0,
+                item_id: "mcp_call_001".to_owned(),
+            },
+        );
+        let raw = stream::iter(vec![Ok(in_progress), Ok(completed), Ok(completed_event())]).boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SamplingEvent::BackendToolCallStarted { call_id, name, .. }
+                if call_id == "mcp_call_001" && name == "mcp_call"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SamplingEvent::BackendToolCallCompleted { call_id, name, result: None, .. }
+                if call_id == "mcp_call_001" && name == "mcp_call"
+        )));
+    }
+
+    #[tokio::test]
+    async fn streamed_refusal_fills_sparse_terminal_response() {
+        let raw = stream::iter(vec![
+            Ok(refusal_done_event("I cannot help with that.")),
+            Ok(completed_event()),
+        ])
+        .boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::ContentFilter));
+                let assistant = response
+                    .items
+                    .iter()
+                    .find_map(|item| match item {
+                        ConversationItem::Assistant(assistant) => Some(assistant),
+                        _ => None,
+                    })
+                    .expect("trailing assistant");
+                assert_eq!(assistant.content.as_ref(), "I cannot help with that.");
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -1000,6 +1472,21 @@ mod tests {
         )
     }
 
+    fn function_call_args_done_event(
+        output_index: u32,
+        arguments: &str,
+    ) -> rs::ResponseStreamEvent {
+        rs::ResponseStreamEvent::ResponseFunctionCallArgumentsDone(
+            rs_types::ResponseFunctionCallArgumentsDoneEvent {
+                name: None,
+                sequence_number: 0,
+                item_id: format!("item-{output_index}"),
+                output_index,
+                arguments: arguments.into(),
+            },
+        )
+    }
+
     type Delta = (u32, Option<String>, Option<String>, Option<String>);
 
     /// Extract all ToolCallDelta events as (tool_index, id, name, arguments_delta).
@@ -1055,11 +1542,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn function_call_args_delta_without_added_event_is_dropped() {
-        // ArgumentsDelta with no preceding OutputItemAdded has no
-        // output_index → tool_index mapping; drop silently.
+    async fn function_call_args_delta_before_added_event_replays_after_metadata() {
+        // Some relays send an arguments fragment before the owning FunctionCall
+        // item. Preserve it until id/name arrive; losing it changes tool intent.
         let events: Vec<Result<rs::ResponseStreamEvent, SamplingError>> = vec![
-            Ok(function_call_args_delta_event(7, "{\"oops\":1}")),
+            Ok(function_call_args_delta_event(7, "{\"kept\":1}")),
+            Ok(function_call_added_event(7, "call_late", "do_thing")),
             Ok(completed_event()),
         ];
         let raw = stream::iter(events).boxed();
@@ -1071,7 +1559,96 @@ mod tests {
             None,
         ))
         .await;
-        assert_eq!(tool_call_deltas(&evs).len(), 0);
+        let deltas = tool_call_deltas(&evs);
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].0, 0);
+        assert_eq!(deltas[0].1.as_deref(), Some("call_late"));
+        assert_eq!(deltas[0].2.as_deref(), Some("do_thing"));
+        assert_eq!(deltas[1].0, 0);
+        assert_eq!(deltas[1].3.as_deref(), Some("{\"kept\":1}"));
+    }
+
+    #[tokio::test]
+    async fn function_call_args_done_before_added_event_replays_after_metadata() {
+        let events: Vec<Result<rs::ResponseStreamEvent, SamplingError>> = vec![
+            Ok(function_call_args_done_event(7, "{\"kept\":true}")),
+            Ok(function_call_added_event(7, "call_late", "do_thing")),
+            Ok(completed_event()),
+        ];
+        let raw = stream::iter(events).boxed();
+        let evs = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+        let deltas = tool_call_deltas(&evs);
+
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].0, 0);
+        assert_eq!(deltas[0].1.as_deref(), Some("call_late"));
+        assert_eq!(deltas[0].2.as_deref(), Some("do_thing"));
+        assert_eq!(deltas[1].0, 0);
+        assert_eq!(deltas[1].3.as_deref(), Some("{\"kept\":true}"));
+    }
+
+    #[tokio::test]
+    async fn function_call_args_done_completes_forwarded_delta_without_duplication() {
+        let events: Vec<Result<rs::ResponseStreamEvent, SamplingError>> = vec![
+            Ok(function_call_added_event(0, "call_suffix", "do_thing")),
+            Ok(function_call_args_delta_event(0, "{\"value\":")),
+            Ok(function_call_args_done_event(0, "{\"value\":1}")),
+            Ok(completed_event()),
+        ];
+        let raw = stream::iter(events).boxed();
+        let evs = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+        let deltas = tool_call_deltas(&evs);
+
+        assert_eq!(deltas.len(), 3);
+        assert_eq!(deltas[1].3.as_deref(), Some("{\"value\":"));
+        assert_eq!(deltas[2].3.as_deref(), Some("1}"));
+    }
+
+    #[tokio::test]
+    async fn conflicting_function_call_args_done_yields_failed_without_arguments() {
+        let events: Vec<Result<rs::ResponseStreamEvent, SamplingError>> = vec![
+            Ok(function_call_added_event(0, "call_conflict", "do_thing")),
+            Ok(function_call_args_delta_event(0, "{\"value\":1}")),
+            Ok(function_call_args_done_event(0, "{\"value\":2}")),
+            Ok(completed_event()),
+        ];
+        let raw = stream::iter(events).boxed();
+        let evs = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+
+        match evs.last() {
+            Some(SamplingEvent::Failed { error, .. }) => {
+                assert_eq!(error.kind, crate::events::SamplingErrorKind::Api);
+                assert_eq!(error.status_code, Some(502));
+                assert!(error.message.contains("function_call_arguments.done"));
+                assert!(!error.message.contains("value"));
+            }
+            other => panic!("expected a failed stream, got {other:?}"),
+        }
+        assert!(
+            !evs.iter()
+                .any(|event| matches!(event, SamplingEvent::Completed { .. }))
+        );
     }
 
     #[tokio::test]

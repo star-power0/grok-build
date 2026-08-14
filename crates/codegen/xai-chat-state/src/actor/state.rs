@@ -50,6 +50,10 @@ pub fn estimate_item_tokens(item: &ConversationItem) -> u64 {
                 match p {
                     ContentPart::Text { text } => bytes += text.len(),
                     ContentPart::Image { .. } => images += 1,
+                    // Opaque provider data can include file/image payloads that
+                    // must survive the next turn. Estimate its serialized size
+                    // instead of silently undercounting it as zero tokens.
+                    ContentPart::Opaque { wire, .. } => bytes += wire.to_string().len(),
                 }
             }
             (bytes as u64) / xai_token_estimation::BYTES_PER_TOKEN
@@ -323,6 +327,28 @@ mod tests {
         ];
         let state = ChatState::new(items, test_sampling_config());
         assert_eq!(state.conversation.len(), 2);
+    }
+
+    #[test]
+    fn opaque_user_content_contributes_to_token_estimation() {
+        use xai_grok_sampling_types::{ContentPart, OpaqueProvider};
+
+        let wire = serde_json::json!({
+            "type": "input_file",
+            "file_data": "x".repeat(4_000),
+            "vendor_transfer_hint": "keep"
+        });
+        let expected = (wire.to_string().len() as u64) / xai_token_estimation::BYTES_PER_TOKEN;
+        let mut user = ConversationItem::user("placeholder");
+        let ConversationItem::User(user_item) = &mut user else {
+            unreachable!("user constructor must return a User item");
+        };
+        user_item.content = vec![ContentPart::Opaque {
+            provider: OpaqueProvider::Responses,
+            wire,
+        }];
+
+        assert_eq!(estimate_item_tokens(&user), expected);
     }
 
     #[test]

@@ -3,6 +3,21 @@ use crate::sampling::types::ChatRequestMessage;
 use crate::sampling::{ConversationItem, ConversationRequest, Role};
 use anyhow::Result;
 
+fn transcript_role_label(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+        // ConversationItem normally normalizes unmodeled provider roles
+        // (such as Chat Completions' `developer`) into a system turn
+        // before this lossy text-only summary is built. Keep that same
+        // conservative role if an `Other` value reaches this boundary:
+        // preserve its text and do not misrepresent it as user or model output.
+        Role::Other => "system",
+    }
+}
+
 pub fn build_transcript(messages: &[ConversationItem]) -> String {
     const MAX_CONTENT_BYTES: usize = 2000;
 
@@ -18,12 +33,7 @@ pub fn build_transcript(messages: &[ConversationItem]) -> String {
     let mut result = String::with_capacity(estimated_capacity);
 
     for m in messages {
-        let role = match m.role() {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-        };
+        let role = transcript_role_label(m.role());
 
         let text_content = m.text_content();
         let content = text_content.trim();
@@ -121,4 +131,14 @@ pub fn build_prompt_from_template(
         prompt = prompt.replace(needle, value);
     }
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmodeled_transcript_role_uses_conservative_system_label() {
+        assert_eq!(transcript_role_label(Role::Other), "system");
+    }
 }

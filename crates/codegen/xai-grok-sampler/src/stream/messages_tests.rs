@@ -267,6 +267,22 @@ async fn multiple_thinking_blocks_emit_per_block_signatures_in_order() {
         vec!["sig-1", "sig-2"],
         "each thinking block emits its own signature in order"
     );
+
+    match evs.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            let reasoning: Vec<_> = response.reasoning_items().collect();
+            assert_eq!(reasoning.len(), 2);
+
+            let rs::SummaryPart::SummaryText(first) = &reasoning[0].summary[0];
+            assert_eq!(first.text, "first");
+            assert_eq!(reasoning[0].encrypted_content.as_deref(), Some("sig-1"));
+
+            let rs::SummaryPart::SummaryText(second) = &reasoning[1].summary[0];
+            assert_eq!(second.text, "second");
+            assert_eq!(reasoning[1].encrypted_content.as_deref(), Some("sig-2"));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -719,4 +735,146 @@ async fn pure_cache_hit_with_zero_uncached_still_emits_usage() {
     assert_eq!(usage.prompt_tokens, 2500);
     assert_eq!(usage.cached_prompt_tokens, 2500);
     assert_eq!(usage.total_tokens, 2501);
+}
+
+/// An Anthropic-compatible endpoint that emits a block type this build does not
+/// model (here `server_tool_use`) must not destroy an in-flight response. Before
+/// the `Unknown` catch-all, this JSON failed `ContentBlock` deserialization and
+/// the whole turn was discarded as a serialization error.
+#[test]
+fn unmodeled_content_block_deserializes_instead_of_failing() {
+    let wire = serde_json::json!({
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {
+            "type": "server_tool_use",
+            "id": "srvtoolu_1",
+            "name": "web_search",
+            "input": { "query": "rust serde flatten" }
+        }
+    });
+
+    let event: MessageStreamEvent =
+        serde_json::from_value(wire.clone()).expect("unmodeled block must parse");
+    let MessageStreamEvent::ContentBlockStart {
+        index,
+        content_block,
+    } = event
+    else {
+        panic!("expected content_block_start");
+    };
+    assert_eq!(index, 1);
+    let ContentBlock::Unknown(unknown) = &content_block else {
+        panic!("expected Unknown block, got {content_block:?}");
+    };
+    assert_eq!(unknown.block_type(), Some("server_tool_use"));
+    // The provider payload survives verbatim, so it can be echoed back on a
+    // later turn when the provider requires it.
+    assert_eq!(
+        unknown.raw.get("id").and_then(|v| v.as_str()),
+        Some("srvtoolu_1")
+    );
+    assert_eq!(
+        serde_json::to_value(&content_block).unwrap(),
+        wire.get("content_block").cloned().unwrap()
+    );
+}
+
+#[test]
+fn unmodeled_stream_event_and_delta_deserialize_instead_of_failing() {
+    let event: MessageStreamEvent = serde_json::from_value(serde_json::json!({
+        "type": "message_metadata",
+        "trace_id": "abc123"
+    }))
+    .expect("unmodeled event must parse");
+    match &event {
+        MessageStreamEvent::Unknown(unknown) => {
+            assert_eq!(unknown.block_type(), Some("message_metadata"));
+            assert_eq!(
+                unknown.raw.get("trace_id").and_then(|v| v.as_str()),
+                Some("abc123")
+            );
+        }
+        other => panic!("expected Unknown event, got {other:?}"),
+    }
+
+    let delta: StreamDelta = serde_json::from_value(serde_json::json!({
+        "type": "citations_delta",
+        "citation": { "type": "web_search_result_location", "url": "https://example.test" }
+    }))
+    .expect("unmodeled delta must parse");
+    match &delta {
+        StreamDelta::Unknown(unknown) => {
+            assert_eq!(unknown.block_type(), Some("citations_delta"));
+        }
+        other => panic!("expected Unknown delta, got {other:?}"),
+    }
+}
+
+/// A stream carrying unmodeled frames around real content still completes with
+/// the text intact, rather than aborting the turn.
+#[tokio::test]
+async fn unmodeled_frames_do_not_abort_a_streamed_response() {
+    let unknown_event: MessageStreamEvent =
+        serde_json::from_value(serde_json::json!({ "type": "message_metadata" })).unwrap();
+    let unknown_delta: StreamDelta =
+        serde_json::from_value(serde_json::json!({ "type": "citations_delta" })).unwrap();
+
+    let raw = stream::iter(vec![
+        Ok(message_start()),
+        Ok(unknown_event),
+        Ok(text_block_start(0)),
+        Ok(text_delta(0, "hello")),
+        Ok(MessageStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: unknown_delta,
+        }),
+        Ok(text_delta(0, " world")),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ])
+    .boxed();
+
+    let events = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match events.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            let text = response
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Assistant(a) => Some(a.content.to_string()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(text, "hello world");
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn overflowing_messages_usage_fails_instead_of_saturating() {
+    let raw = stream::iter(vec![
+        Ok(message_start_with_cache(u32::MAX, 1, 0)),
+        Ok(MessageStreamEvent::MessageStop),
+    ])
+    .boxed();
+    let events = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SamplingEvent::Completed { .. }))
+    );
+    match events.last().unwrap() {
+        SamplingEvent::Failed { error, .. } => {
+            assert_eq!(error.kind, crate::events::SamplingErrorKind::Api);
+            assert_eq!(error.status_code, Some(400));
+            assert!(!error.is_retryable);
+            assert_eq!(error.should_retry, Some(false));
+            assert!(error.message.contains("token usage exceeded"));
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
 }

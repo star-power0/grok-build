@@ -4,6 +4,7 @@ use super::test_support::*;
 use super::*;
 use crate::tool_overrides::*;
 use assert_matches::assert_matches;
+use async_openai::types::mcp::MCPListToolsTool;
 
 #[test]
 fn test_conversation_request_to_responses_api() {
@@ -203,6 +204,55 @@ fn test_responses_api_response_to_conversation_item() {
     assert_eq!(
         a.reasoning_effort, None,
         "no reasoning config on the response => no effort recorded"
+    );
+
+    let response_with_refusal = rs::Response {
+        background: None,
+        billing: None,
+        conversation: None,
+        created_at: 1234567890,
+        completed_at: None,
+        error: None,
+        id: "resp_refusal".to_string(),
+        incomplete_details: None,
+        instructions: None,
+        max_output_tokens: None,
+        metadata: None,
+        model: "grok-3".to_string(),
+        object: "response".to_string(),
+        output: vec![rs::OutputItem::Message(rs::OutputMessage {
+            content: vec![rs::OutputMessageContent::Refusal(rs::RefusalContent {
+                refusal: "I cannot help with that.".to_string(),
+            })],
+            id: "msg_refusal".to_string(),
+            role: rs::AssistantRole::Assistant,
+            status: rs::OutputStatus::Completed,
+        })],
+        parallel_tool_calls: None,
+        previous_response_id: None,
+        prompt: None,
+        prompt_cache_key: None,
+        prompt_cache_retention: None,
+        reasoning: None,
+        safety_identifier: None,
+        service_tier: None,
+        status: rs::Status::Completed,
+        temperature: None,
+        text: None,
+        tool_choice: None,
+        tools: None,
+        top_logprobs: None,
+        top_p: None,
+        truncation: None,
+        usage: None,
+    };
+    let refusal_items = response_to_conversation_items(response_with_refusal);
+    assert_eq!(
+        refusal_items
+            .last()
+            .expect("trailing Assistant")
+            .text_content(),
+        "I cannot help with that."
     );
 
     // Response with function call
@@ -1115,7 +1165,10 @@ fn test_tool_result_with_images_to_responses_api() {
     // Responses API function_call_output only accepts text; image blocks are
     // collapsed to text so strict relays don't reject with 400.
     let rs::FunctionCallOutput::Text(text) = &fco_items[0].output else {
-        panic!("Expected Text output with images (collapsed), got {:?}", fco_items[0].output);
+        panic!(
+            "Expected Text output with images (collapsed), got {:?}",
+            fco_items[0].output
+        );
     };
     assert_eq!(text, "Read image file: photo.png");
 }
@@ -1558,6 +1611,355 @@ fn build_responses_input_multi_turn_reasoning_ordering() {
         }
     }
     assert_eq!(enc_seen, vec!["enc1", "enc2", "enc3"]);
+}
+
+/// Build a typed terminal response, keeping these preservation tests focused on
+/// the output item rather than duplicating every required Responses envelope
+/// field in JSON fixtures.
+fn completed_response_with(output: Vec<rs::OutputItem>, model: &str) -> rs::Response {
+    rs::Response {
+        background: None,
+        billing: None,
+        conversation: None,
+        created_at: 0,
+        completed_at: None,
+        error: None,
+        id: "resp_preservation_test".to_owned(),
+        incomplete_details: None,
+        instructions: None,
+        max_output_tokens: None,
+        metadata: None,
+        model: model.to_owned(),
+        object: "response".to_owned(),
+        output,
+        parallel_tool_calls: None,
+        previous_response_id: None,
+        prompt: None,
+        prompt_cache_key: None,
+        prompt_cache_retention: None,
+        reasoning: None,
+        safety_identifier: None,
+        service_tier: None,
+        status: rs::Status::Completed,
+        temperature: None,
+        text: None,
+        tool_choice: None,
+        tools: None,
+        top_logprobs: None,
+        top_p: None,
+        truncation: None,
+        usage: None,
+    }
+}
+
+/// An `OutputItem::ImageGenerationCall` with a base64 result must survive
+/// inbound conversion, not fall into a wildcard drop.
+#[test]
+fn image_generation_call_with_result_round_trips() {
+    let result = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let output = rs::OutputItem::ImageGenerationCall(rs::ImageGenToolCall {
+        id: "call_img_001".to_owned(),
+        result: Some(result.to_owned()),
+        status: rs::ImageGenToolCallStatus::Completed,
+    });
+    let expected_wire = serde_json::to_value(&output).unwrap();
+
+    let items = response_to_conversation_items(completed_response_with(vec![output], "dall-e-3"));
+
+    // One preserved backend item, then the mandated trailing assistant item.
+    assert_eq!(
+        items.len(),
+        2,
+        "expected backend item plus trailing assistant"
+    );
+    let ConversationItem::BackendToolCall(btc) = &items[0] else {
+        panic!("expected BackendToolCall, got {:?}", items[0]);
+    };
+    let BackendToolKind::Other(ref opaque) = btc.kind else {
+        panic!("expected BackendToolKind::Other, got {:?}", btc.kind);
+    };
+
+    assert_eq!(
+        serde_json::Value::Object(opaque.wire.clone()),
+        expected_wire,
+        "the base64 image result must round-trip byte for byte"
+    );
+    assert_eq!(opaque.item_type(), Some("image_generation_call"));
+}
+
+/// MCP list-tools and approval-request output items must not be dropped.
+#[test]
+fn mcp_output_items_are_preserved() {
+    let list = rs::OutputItem::McpListTools(rs::MCPListTools {
+        id: "call_mcp_list_001".to_owned(),
+        server_label: "firecrawl".to_owned(),
+        tools: vec![MCPListToolsTool {
+            name: "firecrawl_scrape".to_owned(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            annotations: None,
+            description: None,
+        }],
+        error: None,
+    });
+    let approval = rs::OutputItem::McpApprovalRequest(rs::MCPApprovalRequest {
+        id: "approval_001".to_owned(),
+        server_label: "firecrawl".to_owned(),
+        name: "firecrawl_scrape".to_owned(),
+        arguments: "{\"url\":\"https://example.com\"}".to_owned(),
+    });
+    let expected_list = serde_json::to_value(&list).unwrap();
+    let expected_approval = serde_json::to_value(&approval).unwrap();
+
+    let items =
+        response_to_conversation_items(completed_response_with(vec![list, approval], "gpt-4o"));
+
+    assert_eq!(
+        items.len(),
+        3,
+        "MCP items plus trailing assistant must survive"
+    );
+    let ConversationItem::BackendToolCall(list_call) = &items[0] else {
+        panic!("expected first item to be BackendToolCall");
+    };
+    let BackendToolKind::Other(ref list_opaque) = list_call.kind else {
+        panic!("expected Other variant for mcp_list_tools");
+    };
+    assert_eq!(
+        serde_json::Value::Object(list_opaque.wire.clone()),
+        expected_list,
+        "the MCP tool list must round-trip"
+    );
+
+    let ConversationItem::BackendToolCall(approval_call) = &items[1] else {
+        panic!("expected second item to be BackendToolCall");
+    };
+    let BackendToolKind::Other(ref approval_opaque) = approval_call.kind else {
+        panic!("expected Other variant for mcp_approval_request");
+    };
+    assert_eq!(
+        serde_json::Value::Object(approval_opaque.wire.clone()),
+        expected_approval,
+        "the approval request must round-trip"
+    );
+}
+
+/// A retained backend item must replay byte for byte as a request input item.
+/// This is what keeps the server-side prefix cache warm on the next turn.
+#[test]
+fn opaque_backend_tool_call_replays_verbatim_as_input() {
+    let original_wire = serde_json::json!({
+        "type": "file_search_call",
+        "id": "call_fs_001",
+        "queries": ["recent quarterly results"],
+        "status": "completed",
+        "vendor_trace_token": "retain-this-extension"
+    });
+
+    let btc = ConversationItem::BackendToolCall(BackendToolCallItem {
+        kind: BackendToolKind::Other(BackendToolOther {
+            wire: original_wire.as_object().unwrap().clone(),
+        }),
+    });
+
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("find the numbers"),
+        btc,
+        ConversationItem::assistant("here they are"),
+    ]);
+
+    let (content_overrides, item_overrides) = responses_raw_input_overrides(&req);
+    let wire_request: rs::CreateResponse = (&req).into();
+    let mut body = serde_json::to_value(wire_request).unwrap();
+    patch_reasoning_text_types(&mut body);
+    patch_responses_raw_input_overrides(&mut body, &content_overrides, &item_overrides);
+
+    let replayed = body["input"]
+        .as_array()
+        .expect("expected Items input")
+        .iter()
+        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("file_search_call"))
+        .cloned()
+        .expect("the retained backend item must be replayed as an input item");
+
+    assert_eq!(
+        replayed, original_wire,
+        "the item must go back out exactly as it came in"
+    );
+}
+
+/// A Responses `input_file` must be reachable through the canonical opaque
+/// attachment model. This keeps inline base64 files and file IDs distinct while
+/// retaining provider extension fields a compatible endpoint may add.
+#[test]
+fn opaque_responses_input_file_replays_verbatim() {
+    let original_wire = serde_json::json!({
+        "type": "input_file",
+        "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+        "filename": "quarterly-report.pdf",
+        "vendor_transfer_hint": "retain-original"
+    });
+    let mut user = ConversationItem::user("placeholder");
+    let ConversationItem::User(user_item) = &mut user else {
+        unreachable!("user constructor must return a User item");
+    };
+    user_item.content = vec![ContentPart::Opaque {
+        provider: OpaqueProvider::Responses,
+        wire: original_wire.clone(),
+    }];
+    let request = ConversationRequest::from_items(vec![user]);
+
+    let (content_overrides, item_overrides) = responses_raw_input_overrides(&request);
+    let wire_request: rs::CreateResponse = (&request).into();
+    let mut body = serde_json::to_value(wire_request).unwrap();
+
+    // Prove the upstream typed layer really would lose the extension before
+    // testing our final-body restoration.
+    assert!(
+        body["input"][0]["content"][0]
+            .get("vendor_transfer_hint")
+            .is_none(),
+        "the regression fixture must exercise a field the typed enum drops"
+    );
+    patch_responses_raw_input_overrides(&mut body, &content_overrides, &item_overrides);
+    let content = body["input"][0]["content"]
+        .as_array()
+        .expect("user item must have structured content");
+
+    assert_eq!(
+        content[0], original_wire,
+        "file_data, filename, and extension fields must round-trip"
+    );
+}
+
+/// Raw override indexes must follow the actual flattened Responses input, not
+/// the original conversation indexes. This covers preceding system/assistant
+/// items, an assistant function call (which expands to its own input item), and
+/// an image removed by the vision gate (which must not consume a content slot).
+#[test]
+fn raw_responses_overrides_track_flattened_multi_turn_indexes() {
+    let file_wire = serde_json::json!({
+        "type": "input_file",
+        "file_id": "file_001",
+        "filename": "notes.txt",
+        "vendor_content_field": 7
+    });
+    let backend_wire = serde_json::json!({
+        "type": "file_search_call",
+        "id": "fs_after_tool",
+        "queries": ["notes"],
+        "status": "completed",
+        "vendor_item_field": true
+    });
+
+    let mut user = ConversationItem::user("placeholder");
+    let ConversationItem::User(user_item) = &mut user else {
+        unreachable!("user constructor must return a User item");
+    };
+    user_item.content = vec![
+        ContentPart::Text {
+            text: Arc::<str>::from("read this"),
+        },
+        ContentPart::Image {
+            url: Arc::<str>::from("data:image/png;base64,AAAA"),
+        },
+        ContentPart::Opaque {
+            provider: OpaqueProvider::Responses,
+            wire: file_wire.clone(),
+        },
+    ];
+
+    let backend = ConversationItem::BackendToolCall(BackendToolCallItem {
+        kind: BackendToolKind::Other(BackendToolOther {
+            wire: backend_wire.as_object().unwrap().clone(),
+        }),
+    });
+    let mut request = ConversationRequest::from_items(vec![
+        ConversationItem::system("system"),
+        user,
+        assistant_with_calls(&[("call_1", "read_file")]),
+        backend,
+    ]);
+    request.supports_vision = false;
+
+    let (content_overrides, item_overrides) = responses_raw_input_overrides(&request);
+    assert_eq!(content_overrides[0].input_index, 1);
+    assert_eq!(
+        content_overrides[0].content_index, 1,
+        "the dropped image must not consume a serialized content slot"
+    );
+    assert_eq!(
+        item_overrides[0].input_index, 3,
+        "the empty-text assistant expands to just its function call input item"
+    );
+
+    let wire_request: rs::CreateResponse = (&request).into();
+    let mut body = serde_json::to_value(wire_request).unwrap();
+    patch_responses_raw_input_overrides(&mut body, &content_overrides, &item_overrides);
+    assert_eq!(body["input"][1]["content"][1], file_wire);
+    assert_eq!(body["input"][3], backend_wire);
+}
+
+/// An item that cannot be expressed as a request input must degrade to a
+/// visible marker. Sending an unparseable object would 400 the whole request.
+#[test]
+fn unreplayable_backend_item_becomes_a_visible_marker() {
+    // `compaction` is output-only: it has no `rs::Item` input counterpart.
+    let wire = serde_json::json!({
+        "type": "compaction",
+        "id": "cmp_001",
+        "not_an_input_field": { "nested": true }
+    });
+
+    let btc = ConversationItem::BackendToolCall(BackendToolCallItem {
+        kind: BackendToolKind::Other(BackendToolOther {
+            wire: wire.as_object().unwrap().clone(),
+        }),
+    });
+
+    let req = ConversationRequest::from_items(vec![ConversationItem::user("hi"), btc]);
+
+    let wire_request: rs::CreateResponse = (&req).into();
+    let rs::InputParam::Items(items) = wire_request.input else {
+        panic!("expected Items input");
+    };
+
+    let rendered = serde_json::to_string(&items).unwrap();
+    assert!(
+        rendered.contains("backend compaction omitted"),
+        "an unreplayable item must leave a visible trace, got: {rendered}"
+    );
+}
+
+/// The summary must name the item without inlining its payload. A generated
+/// image is megabytes of base64; splicing it in would wreck the token estimate
+/// that compaction depends on.
+#[test]
+fn opaque_backend_summary_names_the_type_without_the_payload() {
+    let huge_b64 = "A".repeat(4096);
+    let item = BackendToolCallItem {
+        kind: BackendToolKind::Other(BackendToolOther {
+            wire: serde_json::json!({
+                "type": "image_generation_call",
+                "id": "ig_001",
+                "result": huge_b64,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        }),
+    };
+
+    let summary = item.text_summary();
+    assert_eq!(summary, "[backend image_generation_call]");
+    assert!(
+        !summary.contains("AAAA"),
+        "the base64 payload must not reach the summary"
+    );
+    assert_eq!(
+        item.id(),
+        "ig_001",
+        "the id must remain readable for dedupe"
+    );
 }
 
 #[test]

@@ -140,6 +140,148 @@ pub enum ContentBlock {
     RedactedThinking {
         data: String,
     },
+    /// Any block type this build does not model: Anthropic server tools
+    /// (`server_tool_use`, `web_search_tool_result`, `code_execution_tool_result`),
+    /// MCP passthrough blocks, `document`, `container_upload`, or a vendor
+    /// extension from an Anthropic-compatible endpoint.
+    ///
+    /// Without this arm a single unmodeled block fails the whole SSE event parse
+    /// and destroys an already-streamed response. The discriminant and the full
+    /// body are preserved so the block round-trips byte-for-byte.
+    #[serde(untagged)]
+    Unknown(UnknownBlock),
+}
+
+/// A content block whose `type` this build does not model, retained verbatim.
+///
+/// `raw` keeps every field including `type`, so re-serializing reproduces the
+/// original wire object. That matters for provider-bound data such as Gemini's
+/// `thought_signature` or Anthropic's server-tool results, which some providers
+/// require to be echoed back on the following turn.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct UnknownBlock {
+    pub raw: serde_json::Map<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for UnknownBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_unknown_messages_wire(
+            deserializer,
+            is_known_content_block_type,
+            "content block",
+        )
+        .map(|raw| Self { raw })
+    }
+}
+
+/// An unmodeled top-level Messages SSE event retained verbatim.
+///
+/// This is distinct from [`UnknownBlock`]: a provider may legitimately use a
+/// discriminant that is known in a *different* Messages context. Only malformed
+/// top-level event types are rejected here.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct UnknownMessageEvent {
+    pub raw: serde_json::Map<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for UnknownMessageEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_unknown_messages_wire(deserializer, is_known_stream_event_type, "stream event")
+            .map(|raw| Self { raw })
+    }
+}
+
+impl UnknownMessageEvent {
+    /// The wire `type` discriminant, when present and a string.
+    pub fn block_type(&self) -> Option<&str> {
+        self.raw.get("type").and_then(|v| v.as_str())
+    }
+}
+
+/// An unmodeled Messages content-block delta retained verbatim.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct UnknownStreamDelta {
+    pub raw: serde_json::Map<String, serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for UnknownStreamDelta {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserialize_unknown_messages_wire(deserializer, is_known_stream_delta_type, "stream delta")
+            .map(|raw| Self { raw })
+    }
+}
+
+impl UnknownStreamDelta {
+    /// The wire `type` discriminant, when present and a string.
+    pub fn block_type(&self) -> Option<&str> {
+        self.raw.get("type").and_then(|v| v.as_str())
+    }
+}
+
+fn deserialize_unknown_messages_wire<'de, D>(
+    deserializer: D,
+    is_known_here: fn(&str) -> bool,
+    context: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+    if let Some(kind) = raw.get("type").and_then(|v| v.as_str()) {
+        if is_known_here(kind) {
+            return Err(serde::de::Error::custom(format!(
+                "known Messages {context} type {kind:?} is malformed"
+            )));
+        }
+    }
+    Ok(raw)
+}
+
+fn is_known_content_block_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text" | "image" | "tool_use" | "tool_result" | "thinking" | "redacted_thinking"
+    )
+}
+
+fn is_known_stream_event_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "message_start"
+            | "message_delta"
+            | "message_stop"
+            | "content_block_start"
+            | "content_block_delta"
+            | "content_block_stop"
+            | "ping"
+            | "error"
+    )
+}
+
+fn is_known_stream_delta_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "text_delta" | "input_json_delta" | "thinking_delta" | "signature_delta"
+    )
+}
+
+impl UnknownBlock {
+    /// The wire `type` discriminant, when present and a string.
+    pub fn block_type(&self) -> Option<&str> {
+        self.raw.get("type").and_then(|v| v.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +427,13 @@ pub enum MessageStreamEvent {
     Error {
         error: StreamError,
     },
+    /// Any event type this build does not model.
+    ///
+    /// Anthropic and Anthropic-compatible providers add top-level events over
+    /// time. Failing the parse aborts the whole turn mid-stream, so an unmodeled
+    /// event is retained verbatim and skipped by the consumer instead.
+    #[serde(untagged)]
+    Unknown(UnknownMessageEvent),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,10 +480,24 @@ pub struct MessageDeltaUsage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamDelta {
-    TextDelta { text: String },
-    InputJsonDelta { partial_json: String },
-    ThinkingDelta { thinking: String },
-    SignatureDelta { signature: String },
+    TextDelta {
+        text: String,
+    },
+    InputJsonDelta {
+        partial_json: String,
+    },
+    ThinkingDelta {
+        thinking: String,
+    },
+    SignatureDelta {
+        signature: String,
+    },
+    /// Any delta type this build does not model, e.g. `citations_delta`.
+    ///
+    /// Retained verbatim rather than failing the parse, which would abort a
+    /// response that has already streamed usable content.
+    #[serde(untagged)]
+    Unknown(UnknownStreamDelta),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +643,56 @@ mod tests {
             serde_json::to_value(ContentBlock::RedactedThinking { data: "abc".into() }).unwrap();
         assert_eq!(json["type"], "redacted_thinking");
         assert_eq!(json["data"], "abc");
+    }
+
+    /// Unknown passthrough is scoped to its enum context. A compatible endpoint
+    /// may reuse a standard discriminant in another envelope; it must not be
+    /// rejected merely because this crate models that string somewhere else.
+    #[test]
+    fn opaque_messages_values_allow_cross_context_discriminants() {
+        let event: MessageStreamEvent =
+            serde_json::from_str(r#"{"type":"text","vendor_event":true}"#)
+                .expect("a content-block type is unknown at top-level, not malformed there");
+        let MessageStreamEvent::Unknown(event) = event else {
+            panic!("expected opaque top-level event");
+        };
+        assert_eq!(event.block_type(), Some("text"));
+
+        let block: ContentBlock = serde_json::from_str(r#"{"type":"message_delta","trace":"x"}"#)
+            .expect("a top-level type is unknown as a content block, not malformed there");
+        let ContentBlock::Unknown(block) = block else {
+            panic!("expected opaque content block");
+        };
+        assert_eq!(block.block_type(), Some("message_delta"));
+
+        let delta: StreamDelta = serde_json::from_str(r#"{"type":"tool_use","trace":"x"}"#)
+            .expect("a content-block type is unknown as a delta, not malformed there");
+        let StreamDelta::Unknown(delta) = delta else {
+            panic!("expected opaque stream delta");
+        };
+        assert_eq!(delta.block_type(), Some("tool_use"));
+    }
+
+    /// The opaque fallbacks must never hide malformed events of the enum they
+    /// belong to. Those are deterministic protocol errors and must stop the
+    /// request instead of silently changing its meaning.
+    #[test]
+    fn malformed_known_messages_values_are_not_downgraded_to_opaque() {
+        assert!(
+            serde_json::from_str::<MessageStreamEvent>(
+                r#"{"type":"message_delta","usage":{"output_tokens":1}}"#
+            )
+            .is_err(),
+            "known message_delta without its required delta must fail"
+        );
+        assert!(
+            serde_json::from_str::<ContentBlock>(r#"{"type":"text"}"#).is_err(),
+            "known text block without text must fail"
+        );
+        assert!(
+            serde_json::from_str::<StreamDelta>(r#"{"type":"text_delta"}"#).is_err(),
+            "known text_delta without text must fail"
+        );
     }
 
     #[test]

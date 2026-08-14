@@ -2,6 +2,36 @@
 
 use super::*;
 
+/// Resolve an opaque attachment part back to a Chat Completions block.
+///
+/// When `provider` matches `ChatCompletions`, the wire object is replayed
+/// verbatim (e.g. `input_audio`, `file`, vendor extensions). Otherwise a
+/// visible marker text block is substituted so the user knows an attachment
+/// was present but incompatible, rather than silently dropping it.
+fn opaque_chat_block(provider: OpaqueProvider, wire: &serde_json::Value) -> ChatContentBlock {
+    if provider == OpaqueProvider::ChatCompletions {
+        // Replay verbatim. If the original was valid JSON for this format,
+        // it deserializes into `Unknown` and re-serializes unchanged.
+        match serde_json::from_value::<ChatContentBlock>(wire.clone()) {
+            Ok(block) => block,
+            Err(_) => ChatContentBlock::Text {
+                text: format!("[attachment: malformed wire JSON]"),
+            },
+        }
+    } else {
+        // Cross-protocol: the object is not valid here. Emit a visible marker
+        // rather than letting the request fail or the part vanish.
+        let type_hint = wire
+            .as_object()
+            .and_then(|m| m.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("<unknown>");
+        ChatContentBlock::Text {
+            text: format!("[attachment: {type_hint} from {provider:?} backend]"),
+        }
+    }
+}
+
 impl From<ChatRequestMessage> for ConversationItem {
     fn from(msg: ChatRequestMessage) -> Self {
         match msg.role {
@@ -19,6 +49,13 @@ impl From<ChatRequestMessage> for ConversationItem {
                         },
                         ChatContentBlock::ImageUrl { image_url } => ContentPart::Image {
                             url: Arc::<str>::from(image_url.url),
+                        },
+                        // `input_audio`, `file`, or a vendor part: kept verbatim
+                        // rather than discarded, so the attachment survives the
+                        // round-trip through canonical history.
+                        ChatContentBlock::Unknown(part) => ContentPart::Opaque {
+                            provider: OpaqueProvider::ChatCompletions,
+                            wire: serde_json::Value::Object(part.raw),
                         },
                     })
                     .collect();
@@ -60,6 +97,12 @@ impl From<ChatRequestMessage> for ConversationItem {
                     images: Vec::new(),
                 })
             }
+            // An unmodeled role (`developer`, legacy `function`). `developer` is
+            // system-equivalent for prompt purposes, so preserve the text as a
+            // system turn instead of dropping the message.
+            Role::Other => ConversationItem::System(SystemItem {
+                content: Arc::<str>::from(msg.text_content()),
+            }),
         }
     }
 }
@@ -84,9 +127,16 @@ pub fn conversation_item_to_chat_message(
                 .iter()
                 .any(|p| matches!(p, ContentPart::Image { .. }));
             let has_images = supports_vision && had_images;
-            // Collapse to a single text block when there are no images, as
-            // the pre-blocks behavior did.
-            let content = if !has_images {
+            // An opaque part can only be expressed in block form, so it forces
+            // the block encoding even when no image is present. Without this the
+            // text collapse below would discard the attachment.
+            let had_opaque = u
+                .content
+                .iter()
+                .any(|p| matches!(p, ContentPart::Opaque { .. }));
+            // Collapse to a single text block when there is nothing that needs
+            // block form, as the pre-blocks behavior did.
+            let content = if !has_images && !had_opaque {
                 let text = u
                     .content
                     .iter()
@@ -109,15 +159,26 @@ pub fn conversation_item_to_chat_message(
                 let blocks: Vec<ChatContentBlock> = u
                     .content
                     .into_iter()
-                    .map(|part| match part {
-                        ContentPart::Text { text } => ChatContentBlock::Text {
+                    .filter_map(|part| match part {
+                        ContentPart::Text { text } => Some(ChatContentBlock::Text {
                             text: text.as_ref().to_owned(),
-                        },
-                        ContentPart::Image { url } => ChatContentBlock::ImageUrl {
-                            image_url: ImageUrl {
-                                url: url.as_ref().to_owned(),
-                            },
-                        },
+                        }),
+                        // Reached with `has_images == false` when an opaque part
+                        // forced block form; keep honoring the vision gate.
+                        ContentPart::Image { url } => {
+                            supports_vision.then(|| ChatContentBlock::ImageUrl {
+                                image_url: ImageUrl {
+                                    url: url.as_ref().to_owned(),
+                                },
+                            })
+                        }
+                        // Replay a part this build does not model only when it
+                        // came from this wire format. Cross-protocol replay would
+                        // send an object the endpoint rejects, so anything else
+                        // degrades to a visible marker rather than a silent drop.
+                        ContentPart::Opaque { provider, wire } => {
+                            Some(opaque_chat_block(provider, &wire))
+                        }
                     })
                     .collect();
                 MessageContent::Blocks(blocks)

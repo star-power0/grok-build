@@ -202,6 +202,30 @@ pub enum ChatContentBlock {
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrl },
+    /// A part type this build does not model: `input_audio`, `file`, `video_url`,
+    /// or a vendor extension from an OpenAI-compatible endpoint.
+    ///
+    /// Retained verbatim so the part round-trips instead of failing the parse of
+    /// the message that contains it.
+    #[serde(untagged)]
+    Unknown(UnknownWirePart),
+}
+
+/// A wire object whose discriminant this build does not model, kept verbatim.
+///
+/// Re-serializing yields the original JSON, which matters for provider-bound
+/// data an endpoint expects echoed back on the next turn.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(transparent)]
+pub struct UnknownWirePart {
+    pub raw: serde_json::Map<String, serde_json::Value>,
+}
+
+impl UnknownWirePart {
+    /// The wire `type` discriminant, when present and a string.
+    pub fn part_type(&self) -> Option<&str> {
+        self.raw.get("type").and_then(|v| v.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -321,7 +345,10 @@ impl ChatRequestMessage {
             .iter()
             .filter_map(|block| match block {
                 ChatContentBlock::Text { text } => Some(text.clone()),
-                ChatContentBlock::ImageUrl { .. } => None,
+                // Non-text parts contribute no text. An unmodeled part is not
+                // stringified here: emitting its raw JSON as prose would corrupt
+                // the visible transcript.
+                ChatContentBlock::ImageUrl { .. } | ChatContentBlock::Unknown(_) => None,
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -359,6 +386,10 @@ pub enum Role {
     User,
     Assistant,
     Tool,
+    /// A role this build does not model, notably OpenAI's `developer` and the
+    /// deprecated `function`. Without this arm such a message fails to parse.
+    #[serde(other)]
+    Other,
 }
 
 /// Calculate how many chat messages to keep for a given target prompt index (0-based, inclusive).
@@ -481,14 +512,46 @@ pub struct ChatChoice {
     pub finish_reason: Option<FinishReason>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(try_from = "String", into = "String")]
 pub enum FinishReason {
     Stop,
     Length,
     ToolCalls,
     ContentFilter,
     FunctionCall,
+    /// Preserve provider-specific terminal labels instead of rejecting the
+    /// entire otherwise-valid response. The normalized response maps this to
+    /// the conservative `Stop` reason and retains the raw label separately.
+    Unknown(String),
+}
+
+impl TryFrom<String> for FinishReason {
+    type Error = std::convert::Infallible;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Ok(match value.as_str() {
+            "stop" => Self::Stop,
+            "length" => Self::Length,
+            "tool_calls" => Self::ToolCalls,
+            "content_filter" => Self::ContentFilter,
+            "function_call" => Self::FunctionCall,
+            _ => Self::Unknown(value),
+        })
+    }
+}
+
+impl From<FinishReason> for String {
+    fn from(reason: FinishReason) -> Self {
+        match reason {
+            FinishReason::Stop => "stop".to_owned(),
+            FinishReason::Length => "length".to_owned(),
+            FinishReason::ToolCalls => "tool_calls".to_owned(),
+            FinishReason::ContentFilter => "content_filter".to_owned(),
+            FinishReason::FunctionCall => "function_call".to_owned(),
+            FinishReason::Unknown(value) => value,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1119,6 +1182,41 @@ pub struct CreateResponseWrapper {
     /// `async_openai`'s `rs::Tool` enum (e.g., `x_search`). Injected
     /// as raw JSON into the serialized request body's `tools` array.
     pub extra_tool_entries: Vec<serde_json::Value>,
+
+    /// Provider-bound Responses content parts whose original JSON must replace
+    /// async-openai's typed serialization after request construction.
+    ///
+    /// `InputContent` is a closed upstream enum. It understands the standard
+    /// `input_file` shape, but serde would silently discard extension fields
+    /// an OpenAI-compatible endpoint adds. These overrides retain the original
+    /// validated session payload until the final JSON body is assembled.
+    pub raw_input_content_overrides: Vec<ResponsesRawContentOverride>,
+
+    /// Provider-bound Responses input items to restore after typed
+    /// serialization. This is the item-level equivalent of the content
+    /// overrides above, used for retained backend tool calls such as MCP,
+    /// file-search, computer-use, and image-generation calls.
+    pub raw_input_item_overrides: Vec<ResponsesRawItemOverride>,
+}
+
+/// One raw Responses content part to restore after typed request serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponsesRawContentOverride {
+    /// Index in the serialized top-level `input` array.
+    pub input_index: usize,
+    /// Index inside that input message's structured `content` array.
+    pub content_index: usize,
+    /// Original provider JSON, retained unchanged from the conversation item.
+    pub wire: serde_json::Value,
+}
+
+/// One raw Responses input item to restore after typed request serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResponsesRawItemOverride {
+    /// Index in the serialized top-level `input` array.
+    pub input_index: usize,
+    /// Original provider JSON, retained unchanged from the conversation item.
+    pub wire: serde_json::Value,
 }
 
 impl CreateResponseWrapper {
@@ -1135,6 +1233,8 @@ impl CreateResponseWrapper {
             x_grok_user_id: None,
             trace: None,
             extra_tool_entries: vec![],
+            raw_input_content_overrides: vec![],
+            raw_input_item_overrides: vec![],
         }
     }
 
@@ -1266,8 +1366,8 @@ mod tests {
     }
 
     #[test]
-    fn chat_finish_reason_unknown_value_still_fails() {
-        let result = serde_json::from_value::<ChatCompletionChunk>(json!({
+    fn chat_finish_reason_unknown_value_is_preserved() {
+        let chunk: ChatCompletionChunk = serde_json::from_value(json!({
             "id": "chunk",
             "object": "chat.completion.chunk",
             "created": 1,
@@ -1277,8 +1377,12 @@ mod tests {
                 "delta": {"content": "partial"},
                 "finish_reason": "unexpected"
             }]
-        }));
-        assert!(result.is_err());
+        }))
+        .unwrap();
+        assert_eq!(
+            chunk.choices[0].finish_reason,
+            Some(FinishReason::Unknown("unexpected".into()))
+        );
     }
 
     #[test]

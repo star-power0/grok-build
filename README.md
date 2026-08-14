@@ -16,8 +16,13 @@
 - 非标准 Responses `ping` 心跳。
 - Chat Completions 流式空 `finish_reason`。
 - OpenAI Chat Completions / Responses 后端不接受工具结果图片块导致的 Agent 崩溃；“射”站点只是实测样本，修复按后端通用生效。
+- 三协议保真与安全降级：Responses 的 opaque input file/backend item 通过最终请求体位置恢复扩展字段；
+  image/MCP/backend output、incomplete reason、stream lifecycle 可保留。Chat 兼容未建模 role/content，
+  多 choice 不会拼接成单一回答。Messages 保留 redacted/multiple thinking 与未知合法 event/block/delta，
+  同时拒绝已知类型的畸形 JSON，避免 opaque fallback 掩盖协议错误。
+- 用户真实会话已确认 Chat Completions 与 Responses 的同会话续接、图片/文件识别传输和流式工具调用有改善。
 
-正常标准协议帧仍优先走上游原有严格解析逻辑。
+正常标准协议帧仍优先走上游原有严格解析逻辑。以上是针对已覆盖帧形态的兼容修复，不代表 Chat Completions、Responses 与 Anthropic Messages 的所有合法扩展字段均可无损转发；跨协议无法安全表达的数据会变成可见 marker 而不是静默删除。**已知问题：部分第三方 Anthropic Messages 兼容端点在多轮或流式场景仍可能有协议问题，已记录为后续修复项。** 完整改动、测试矩阵与边界见 [FORK_CHANGES.md](./FORK_CHANGES.md)。
 
 ## 安装到 Grok App
 

@@ -66,6 +66,7 @@ pub fn stream_chat_completions<'a>(
         let mut usage: Option<TokenUsage> = None;
         let mut cost_usd_ticks: Option<i64> = None;
         let mut finish_reason: Option<StopReason> = None;
+        let mut raw_finish_reason: Option<String> = None;
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
@@ -139,6 +140,25 @@ pub fn stream_chat_completions<'a>(
                 usage = Some(u.into());
             }
 
+            // ConversationResponse has one canonical Assistant item. Mixing
+            // alternate Chat Completions choices into that item corrupts text,
+            // reasoning, tool calls, and terminal reasons. Until the internal
+            // response model can carry alternatives, reject them explicitly.
+            if chunk.choices.iter().any(|choice| choice.index != 0) {
+                let err = SamplingError::Api {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    message: "Chat Completions streaming multiple choices is unsupported".to_string(),
+                    model_metadata: None,
+                    retry_after_secs: None,
+                    should_retry: Some(false),
+                };
+                yield SamplingEvent::Failed {
+                    request_id: request_id.clone(),
+                    error: SamplingErrorInfo::from(&err),
+                };
+                return;
+            }
+
             // Track whether this chunk carried meaningful content.
             // Set inside the choices loop and checked at the end.
             let mut chunk_has_content = false;
@@ -146,6 +166,7 @@ pub fn stream_chat_completions<'a>(
             for choice in chunk.choices.into_iter() {
                 first_choice_seen = true;
                 if let Some(fr) = choice.finish_reason {
+                    raw_finish_reason = Some(fr.clone().into());
                     finish_reason = Some(fr.into());
                     chunk_has_content = true;
                 }
@@ -296,7 +317,7 @@ pub fn stream_chat_completions<'a>(
             doom_loop_signals: Vec::new(),
             stop_message: None,
             message_id: None,
-            raw_stop_reason: None,
+            raw_stop_reason: raw_finish_reason,
             stop_sequence: None,
         };
 
@@ -428,6 +449,28 @@ mod tests {
                 assert_eq!(a.content.as_ref(), "Hello, world!");
                 assert_eq!(response.stop_reason, Some(StopReason::Stop));
                 assert_eq!(response.message_chunks_emitted, 2);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_finish_reason_is_preserved_without_failing_the_stream() {
+        let mut chunk = make_chunk(vec![ChatChunkDelta::default()]);
+        chunk.choices[0].finish_reason = Some(FinishReason::Unknown("provider_paused".into()));
+        let raw = stream::iter(vec![Ok(chunk)]).boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await;
+
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::Stop));
+                assert_eq!(response.raw_stop_reason.as_deref(), Some("provider_paused"));
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -583,6 +626,57 @@ mod tests {
                 assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn multiple_choices_fail_before_any_candidate_delta_is_emitted() {
+        let raw = stream::iter(vec![Ok(make_chunk(vec![
+            ChatChunkDelta {
+                role: Some(Role::Assistant),
+                content: Some("candidate zero".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            ChatChunkDelta {
+                role: Some(Role::Assistant),
+                content: Some("candidate one".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+        ]))])
+        .boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await;
+
+        assert!(matches!(events[0], SamplingEvent::StreamStarted { .. }));
+        assert_eq!(events.len(), 2);
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                SamplingEvent::FirstToken { .. }
+                    | SamplingEvent::ChannelToken { .. }
+                    | SamplingEvent::ToolCallDelta { .. }
+                    | SamplingEvent::Completed { .. }
+            )),
+            "an unsupported alternate choice must not leak a partial canonical response"
+        );
+        match &events[1] {
+            SamplingEvent::Failed { error, .. } => {
+                assert_eq!(error.kind, crate::events::SamplingErrorKind::Api);
+                assert_eq!(error.status_code, Some(400));
+                assert!(!error.is_retryable);
+                assert_eq!(error.should_retry, Some(false));
+                assert!(error.message.contains("multiple choices"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
         }
     }
 

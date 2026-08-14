@@ -324,6 +324,10 @@ impl ChatStateActor {
                     .map(|p| match p {
                         ContentPart::Text { text } => text.len(),
                         ContentPart::Image { url } => url.len(),
+                        // Provider-bound opaque parts may carry inline files or
+                        // media. Account for their wire JSON so prune telemetry
+                        // never pretends retained data is free.
+                        ContentPart::Opaque { wire, .. } => wire.to_string().len(),
                     })
                     .sum::<usize>(),
                 ConversationItem::Assistant(a) => a.content.len(),

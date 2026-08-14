@@ -4,7 +4,7 @@
 
 - 上游基线：`SOURCE_REV` 中记录的 revision。
 - 配套桌面端：[star-power0/grok-app](https://github.com/star-power0/grok-app)。
-- 当前发布：`v0.2.120-star-power0.1`。
+- 当前发布：`v0.2.120-star-power0.2`。
 - 适用平台：当前仅提供 Windows x64 二进制包。
 
 ## 为什么需要这个 fork
@@ -14,6 +14,39 @@
 本 fork 只在严格解析已经失败时执行窄范围兼容处理；标准上游帧保持原解析路径和语义。
 
 ## 本 fork 的修复
+
+### 0. 三协议保真与安全降级（2026-08-13）
+
+本轮将 Chat Completions、Responses 与 Anthropic Messages 的兼容目标从“能解析已知帧”扩展为：
+标准字段保持原语义；兼容端点新增的合法 provider-bound 数据尽量原样保存；无法在目标协议安全
+表达的数据必须留下可见降级标记，绝不静默丢掉工具调用、附件或 reasoning 因果。
+
+- **Responses**：保留 image generation 结果、MCP/file-search 等 backend output item、
+  `incomplete_details.reason`、MCP/image lifecycle；对闭合 upstream enum 不能承载的 input file
+  和 backend item，在 typed 序列化后按 input 位置恢复原始 JSON，避免 extension 字段被截断。
+  output-only 或无法作为 input 的 item 会生成可见 marker，而不是发送会导致 400 的原始对象。
+- **Chat Completions**：未建模 role/content part 走 opaque 保留；多 choice stream 在发出任一候选
+  delta 前明确失败，不把多个 choice 拼成一条回答；reasoning channel、unknown finish reason、
+  malformed tool arguments 有明确路径。
+- **Anthropic Messages**：redacted thinking、多 thinking block、unknown event/content block/delta
+  均可保留，不会因合法扩展中断已输出内容；但已知类型缺必填字段仍是确定性 serialization error，
+  不会被 opaque fallback 吞掉。opaque 判断按顶层 event、content block、stream delta 各自的
+  discriminant 作用域执行，允许兼容端点跨上下文复用名称。
+- **计数与工具安全**：Messages usage 溢出明确失败而不是饱和截断；不完整工具 arguments 只缓存，
+  直到明确完成才形成可执行 tool call。Chat-state 的内存/令牌估算也会计入 opaque wire JSON，
+  不把可回放的 inline file/media 错估为零；相关 `ContentPart::Opaque` 非穷尽 match 已补齐并有
+  定向回归。完整 pager release 构建状态以本节所列验证与实际部署记录为准。
+
+验证：Chat conversion 24 项、Responses conversion 45 项、Messages conversion 15 项、
+Responses stream 24 项、Messages stream 22 项、Chat stream 12 项、client 44 项、actor 14 项
+已通过；新增的 Messages opaque scope 类型回归 8 项通过。用户随后在真实软件中确认：Chat Completions 与
+Responses 可在同一会话中更稳定地续接，图片/文件传输识别和流式工具调用均有改善。
+
+#### 已知问题：Anthropic Messages（后续修复）
+
+上述 fixture 覆盖不代表所有第三方 Anthropic Messages 兼容端点均已解决。用户实测仍发现部分
+Messages 多轮或流式会话有协议问题。本 fork 将它列为待修 bug：后续应以实际失败帧补充 fixture 与
+解析/重放路径；在修复前，不把 Messages 宣称为完全无损或完全兼容。
 
 ### 1. Responses 稀疏流式帧兼容
 
@@ -44,9 +77,15 @@ VC 的 `deepseek-v4-flash` 是该问题的首个实测样本，修复机制本�
 
 “射”站点只是该通用后端兼容问题的实测样本。
 
+需要说明降级的边界：模型侧的工具结果按各协议的原生语义编码，Chat Completions /
+Responses 的工具结果本身就是文本语义，因此图片改为文本摘要是协议内的正确表达，而不是
+丢弃证据。原始富结果不会消失——桌面端 Host 现在把完整工具输出写入会话私有工件，UI 可
+展开查看全文（见 grok-app 的 `session_tool_artifact`）。也就是说：模型看到符合其协议
+的内容，用户仍能看到完整原始结果。
+
 ## 与 Grok App 配套使用
 
-1. 从本仓库 Releases 下载 `grok-build-v0.2.120-star-power0.1-windows-x64.zip` 并解压；
+1. 从本仓库 Releases 下载 `grok-build-v0.2.120-star-power0.2-windows-x64.zip` 并解压；
 2. 在 Grok App 的 CLI 路径设置中选择解压后的 `grok.exe`；
 3. 从 [Grok App Releases](https://github.com/star-power0/grok-app/releases) 下载 GUI；
 4. 在自定义站点中按原有方式配置模型与协议。

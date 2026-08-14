@@ -513,3 +513,70 @@ fn upgrade_legacy_reasoning_singular_anthropic_no_id() {
     assert_eq!(r.id, "");
     assert_eq!(r.encrypted_content.as_deref(), Some("signature-bytes-here"));
 }
+
+/// An Anthropic-compatible endpoint's unmodeled block (here `document`) must
+/// survive canonical history and replay verbatim to the same backend.
+#[test]
+fn opaque_messages_attachment_replays_verbatim() {
+    let document = serde_json::json!({
+        "type": "document",
+        "source": { "type": "base64", "media_type": "application/pdf", "data": "JVBER" }
+    });
+
+    let mut req = messages_test_request(None);
+    req.supports_vision = true;
+    req.items = vec![ConversationItem::User(UserItem {
+        content: vec![
+            ContentPart::Text {
+                text: "summarize".into(),
+            },
+            ContentPart::Opaque {
+                provider: OpaqueProvider::Messages,
+                wire: document.clone(),
+            },
+        ],
+        synthetic_reason: None,
+        ..Default::default()
+    })];
+
+    let wire = build_messages_request(&req);
+    let crate::messages::MessageContent::Blocks(blocks) = &wire.messages[0].content else {
+        panic!("expected block content");
+    };
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(serde_json::to_value(&blocks[1]).unwrap(), document);
+}
+
+/// A Chat-format attachment cannot be sent on the Messages wire, so it degrades
+/// to a visible marker instead of producing a request the endpoint rejects.
+#[test]
+fn cross_protocol_opaque_attachment_becomes_a_marker_on_messages() {
+    let mut req = messages_test_request(None);
+    req.supports_vision = true;
+    req.items = vec![ConversationItem::User(UserItem {
+        content: vec![ContentPart::Opaque {
+            provider: OpaqueProvider::ChatCompletions,
+            wire: serde_json::json!({ "type": "input_audio", "input_audio": { "data": "UklGRg==" } }),
+        }],
+        synthetic_reason: None,
+        ..Default::default()
+    })];
+
+    let wire = build_messages_request(&req);
+    let crate::messages::MessageContent::Blocks(blocks) = &wire.messages[0].content else {
+        panic!("expected block content");
+    };
+    match &blocks[0] {
+        crate::messages::ContentBlock::Text { text, .. } => {
+            assert!(
+                text.contains("input_audio"),
+                "marker names the type: {text}"
+            );
+            assert!(
+                text.contains("attachment"),
+                "marker is recognizable: {text}"
+            );
+        }
+        other => panic!("expected a text marker, got {other:?}"),
+    }
+}

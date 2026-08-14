@@ -714,6 +714,7 @@ mod tests {
             supported_in_api: Some(true),
             reasoning_effort: Some(ReasoningEffort::High),
             supports_reasoning_effort: Some(true),
+            supports_vision: Some(true),
             reasoning_efforts: vec![ReasoningEffortOption {
                 id: "deep".to_string(),
                 value: ReasoningEffort::High,

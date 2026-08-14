@@ -528,8 +528,8 @@ pub(crate) async fn generate_session_compact(
                                 timing.record_delta();
                                 content.push_str(delta_content);
                             }
-                            if let Some(fr) = choice.finish_reason {
-                                let sr = xai_grok_sampling_types::StopReason::from(fr);
+                            if let Some(fr) = &choice.finish_reason {
+                                let sr = xai_grok_sampling_types::StopReason::from(fr.clone());
                                 truncated =
                                     matches!(sr, xai_grok_sampling_types::StopReason::Length);
                                 stop_reason = Some(sr.as_str().to_string());
@@ -1740,6 +1740,7 @@ mod reasoning_compaction_regression_tests {
             attribution_callback: None,
             bearer_resolver: None,
             supports_backend_search: false,
+            supports_vision: true,
             compactions_remaining: None,
             compaction_at_tokens: None,
             doom_loop_recovery: None,

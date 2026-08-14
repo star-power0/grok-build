@@ -613,3 +613,91 @@ fn upgrade_then_fold_through_conversation_to_chat_messages() {
         "reconstructed sibling folded onto assistant.reasoning_content"
     );
 }
+
+/// An OpenAI-compatible endpoint sending a part this build does not model (here
+/// `input_audio`) must round-trip byte-for-byte. Before the `Unknown` catch-all,
+/// the whole message failed to deserialize.
+#[test]
+fn unmodeled_chat_content_part_round_trips_verbatim() {
+    let wire = serde_json::json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "transcribe this" },
+            {
+                "type": "input_audio",
+                "input_audio": { "data": "UklGRg==", "format": "wav" }
+            }
+        ]
+    });
+
+    let msg: ChatRequestMessage =
+        serde_json::from_value(wire).expect("unmodeled part must not fail the message parse");
+
+    // Canonical history keeps the attachment instead of discarding it.
+    let item: ConversationItem = msg.into();
+    let ConversationItem::User(user) = &item else {
+        panic!("expected user item, got {item:?}");
+    };
+    assert_eq!(user.content.len(), 2);
+    match &user.content[1] {
+        ContentPart::Opaque { provider, wire } => {
+            assert_eq!(*provider, OpaqueProvider::ChatCompletions);
+            assert_eq!(
+                wire.get("type").and_then(|v| v.as_str()),
+                Some("input_audio")
+            );
+        }
+        other => panic!("expected Opaque part, got {other:?}"),
+    }
+
+    // Replayed to the same backend, the original object is reproduced exactly.
+    let msgs = conversation_to_chat_messages(vec![item], true);
+    let blocks = msgs[0].content.blocks();
+    assert_eq!(
+        serde_json::to_value(&blocks[1]).unwrap(),
+        serde_json::json!({
+            "type": "input_audio",
+            "input_audio": { "data": "UklGRg==", "format": "wav" }
+        })
+    );
+}
+
+/// An opaque part from a different wire format cannot be replayed as-is, so it
+/// degrades to a visible marker rather than being dropped or corrupting the
+/// request.
+#[test]
+fn cross_protocol_opaque_part_degrades_to_a_visible_marker() {
+    let item = ConversationItem::User(UserItem {
+        content: vec![ContentPart::Opaque {
+            provider: OpaqueProvider::Messages,
+            wire: serde_json::json!({ "type": "document", "source": { "type": "base64" } }),
+        }],
+        synthetic_reason: None,
+        ..Default::default()
+    });
+
+    let msgs = conversation_to_chat_messages(vec![item], true);
+    let text = msgs[0].text_content();
+    assert!(
+        text.contains("document"),
+        "marker names the part type: {text}"
+    );
+    assert!(
+        text.contains("attachment"),
+        "marker is recognizable: {text}"
+    );
+}
+
+/// A role this build does not model (OpenAI `developer`) must not fail the parse.
+#[test]
+fn unmodeled_role_parses_and_keeps_its_text() {
+    let msg: ChatRequestMessage = serde_json::from_value(serde_json::json!({
+        "role": "developer",
+        "content": "follow the style guide"
+    }))
+    .expect("developer role must parse");
+    assert_eq!(msg.role, Role::Other);
+
+    let item: ConversationItem = msg.into();
+    assert_eq!(item.text_content(), "follow the style guide");
+}

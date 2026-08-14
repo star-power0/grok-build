@@ -47,6 +47,11 @@ pub(crate) fn messages_event_has_meaningful_content(event: &MessageStreamEvent) 
         | MessageStreamEvent::ContentBlockDelta { .. }
         | MessageStreamEvent::ContentBlockStop { .. }
         | MessageStreamEvent::Error { .. } => true,
+        // An unmodeled event proves the server is still working, but it carries
+        // no content this build can render. Treating it as meaningless keeps the
+        // content-idle timeout effective against a relay that only loops
+        // unrecognized frames.
+        MessageStreamEvent::Unknown(_) => false,
     }
 }
 
@@ -128,7 +133,7 @@ pub fn stream_messages<'a>(
         // `ConversationItem::Reasoning` before the trailing Assistant.
         let mut assistant_text = String::new();
         let mut assistant_tool_calls: Vec<ToolCall> = Vec::new();
-        let mut assistant_reasoning: Option<rs::ReasoningItem> = None;
+        let mut assistant_reasoning: Vec<rs::ReasoningItem> = Vec::new();
 
         // Index counters
         let mut chunk_index: u64 = 0;
@@ -173,6 +178,16 @@ pub fn stream_messages<'a>(
             let event_has_content = messages_event_has_meaningful_content(&event);
 
             match event {
+                // An event type this build does not model. Skipping it keeps a
+                // response that has already streamed usable content deliverable;
+                // failing the parse here would discard the whole turn.
+                MessageStreamEvent::Unknown(ref unknown) => {
+                    tracing::debug!(
+                        event_type = unknown.block_type().unwrap_or("<untyped>"),
+                        "messages stream: skipping unmodeled top-level event"
+                    );
+                }
+
                 MessageStreamEvent::MessageStart { message } => {
                     final_message_id = Some(message.id.clone());
                     final_model = Some(message.model.clone());
@@ -314,6 +329,16 @@ pub fn stream_messages<'a>(
                             StreamDelta::SignatureDelta { signature } => {
                                 state.signature = signature;
                             }
+                            // A delta type this build does not model (e.g.
+                            // `citations_delta`). Skipped rather than fatal: the
+                            // response so far stays valid and deliverable.
+                            StreamDelta::Unknown(ref unknown) => {
+                                tracing::debug!(
+                                    delta_type = unknown.block_type().unwrap_or("<untyped>"),
+                                    index,
+                                    "messages stream: skipping unmodeled content_block_delta"
+                                );
+                            }
                             StreamDelta::TextDelta { text } => {
                                 if !text.is_empty() {
                                     state.text_acc.push_str(&text);
@@ -392,7 +417,7 @@ pub fn stream_messages<'a>(
                                     } else {
                                         Some(state.signature)
                                     };
-                                    assistant_reasoning = Some(rs::ReasoningItem {
+                                    assistant_reasoning.push(rs::ReasoningItem {
                                         id: String::new(),
                                         summary,
                                         content: None,
@@ -527,14 +552,44 @@ pub fn stream_messages<'a>(
         // ── Build the final response ─────────────────────────────────
         let model_id = final_model.unwrap_or_default();
         // Match the OAI Responses convention: prompt_tokens = full prompt, cached_prompt_tokens = cache hits only.
-        let total_prompt_tokens = final_input_tokens
-            .saturating_add(final_cache_read_input_tokens)
-            .saturating_add(final_cache_creation_input_tokens);
+        // TokenUsage is u32, so do not silently saturate malformed or future
+        // provider counters into a plausible-looking context total.
+        let Some(total_prompt_tokens) = final_input_tokens
+            .checked_add(final_cache_read_input_tokens)
+            .and_then(|total| total.checked_add(final_cache_creation_input_tokens))
+        else {
+            let err = SamplingError::Api {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                message: "Messages token usage exceeded the supported u32 range".to_string(),
+                model_metadata: None,
+                retry_after_secs: None,
+                should_retry: Some(false),
+            };
+            yield SamplingEvent::Failed {
+                request_id: request_id.clone(),
+                error: SamplingErrorInfo::from(&err),
+            };
+            return;
+        };
+        let Some(total_tokens) = total_prompt_tokens.checked_add(final_output_tokens) else {
+            let err = SamplingError::Api {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                message: "Messages token usage exceeded the supported u32 range".to_string(),
+                model_metadata: None,
+                retry_after_secs: None,
+                should_retry: Some(false),
+            };
+            yield SamplingEvent::Failed {
+                request_id: request_id.clone(),
+                error: SamplingErrorInfo::from(&err),
+            };
+            return;
+        };
         let usage = if total_prompt_tokens > 0 || final_output_tokens > 0 {
             Some(TokenUsage {
                 prompt_tokens: total_prompt_tokens,
                 completion_tokens: final_output_tokens,
-                total_tokens: total_prompt_tokens.saturating_add(final_output_tokens),
+                total_tokens,
                 reasoning_tokens: 0,
                 cached_prompt_tokens: final_cache_read_input_tokens,
                 cache_creation_prompt_tokens: final_cache_creation_input_tokens,
@@ -560,10 +615,10 @@ pub fn stream_messages<'a>(
             reasoning_effort: None,
         });
 
-        let mut items: Vec<ConversationItem> = Vec::new();
-        if let Some(r) = assistant_reasoning {
-            items.push(ConversationItem::Reasoning(r));
-        }
+        let mut items: Vec<ConversationItem> = assistant_reasoning
+            .into_iter()
+            .map(ConversationItem::Reasoning)
+            .collect();
         items.push(assistant_item);
 
         let stream_end = Instant::now();

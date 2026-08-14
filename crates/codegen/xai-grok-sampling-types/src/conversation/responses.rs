@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Resolve an opaque attachment part back to a Responses input item.
+///
+/// When `provider` matches `Responses`, the wire object is replayed verbatim
+/// (e.g. `input_file` with `file_id`/`file_data`, or a vendor content type).
+/// Otherwise a text marker is substituted so an incompatible attachment is
+/// visible rather than silently dropped.
+fn opaque_responses_input(provider: OpaqueProvider, wire: &serde_json::Value) -> rs::InputContent {
+    if provider == OpaqueProvider::Responses {
+        if let Ok(content) = serde_json::from_value::<rs::InputContent>(wire.clone()) {
+            return content;
+        }
+    }
+    let type_hint = wire
+        .as_object()
+        .and_then(|m| m.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("<unknown>");
+    rs::InputContent::InputText(rs::InputTextContent {
+        text: format!("[attachment: {type_hint} from {provider:?} backend]"),
+    })
+}
+
 /// Flatten `response.output` into `ConversationItem`s, preserving emission
 /// order. Replaying that order byte for byte on the next turn is what keeps
 /// the server-side prefix cache hot.
@@ -28,12 +50,19 @@ pub fn response_to_conversation_items(response: rs::Response) -> Vec<Conversatio
         match item {
             rs::OutputItem::Message(msg) => {
                 for content_part in msg.content {
-                    if let rs::OutputMessageContent::OutputText(text_content) = content_part {
-                        if !content.is_empty() {
-                            content.push('\n');
+                    let visible_text = match content_part {
+                        rs::OutputMessageContent::OutputText(text_content) => text_content.text,
+                        // Refusals are visible model output. Preserve them as
+                        // assistant content instead of silently dropping a
+                        // compliant Responses terminal payload.
+                        rs::OutputMessageContent::Refusal(refusal_content) => {
+                            refusal_content.refusal
                         }
-                        content.push_str(&text_content.text);
+                    };
+                    if !content.is_empty() {
+                        content.push('\n');
                     }
+                    content.push_str(&visible_text);
                 }
             }
             rs::OutputItem::FunctionCall(fc) => {
@@ -68,10 +97,35 @@ pub fn response_to_conversation_items(response: rs::Response) -> Vec<Conversatio
                     kind: BackendToolKind::CodeInterpreter(ci),
                 }));
             }
-            rs::OutputItem::McpCall(_) => {
+            // Everything else the Responses API can legally emit:
+            // `mcp_call`, `mcp_list_tools`, `mcp_approval_request`,
+            // `file_search_call`, `image_generation_call`, `computer_call`,
+            // `local_shell_call`, `shell_call` / `shell_call_output`,
+            // `apply_patch_call` / `apply_patch_call_output`, `compaction`.
+            //
+            // These used to be counted (or ignored) and then discarded. That
+            // destroyed a generated image outright and silently shortened the
+            // replayed prefix on the following turn. Re-serializing the item
+            // keeps the discriminant and body so it can be sent back unchanged.
+            other => {
                 backend_tool_count += 1;
+                match serde_json::to_value(&other) {
+                    Ok(serde_json::Value::Object(wire)) => {
+                        items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
+                            kind: BackendToolKind::Other(BackendToolOther { wire }),
+                        }));
+                    }
+                    // `OutputItem` is an internally-tagged enum, so it always
+                    // serializes to an object; a non-object or an error means
+                    // the payload held something unrepresentable. Log it rather
+                    // than fabricating an item with no body.
+                    Ok(_) | Err(_) => {
+                        tracing::warn!(
+                            "dropped a backend output item that would not serialize to an object"
+                        );
+                    }
+                }
             }
-            _ => {}
         }
     }
 
@@ -169,6 +223,134 @@ pub(super) fn build_responses_input(req: &ConversationRequest) -> rs::InputParam
         .flat_map(|item| conversation_item_to_input_items(item, req.supports_vision))
         .collect();
     rs::InputParam::Items(items)
+}
+
+/// Capture provider-bound opaque content and backend items with the positions
+/// they will occupy in the typed Responses input array.
+///
+/// The upstream request structs are intentionally used for validation and for
+/// every standard field. Their closed enums cannot retain arbitrary extensions,
+/// though, so the HTTP client restores only these recorded original values after
+/// serialization. The positional ledger is calculated from the same conversion
+/// rules as `conversation_item_to_input_items`, which keeps it stable without
+/// relying on ids that some input messages do not carry.
+pub fn responses_raw_input_overrides(
+    req: &ConversationRequest,
+) -> (
+    Vec<crate::ResponsesRawContentOverride>,
+    Vec<crate::ResponsesRawItemOverride>,
+) {
+    let mut content_overrides = Vec::new();
+    let mut item_overrides = Vec::new();
+    let mut input_index = 0usize;
+
+    for item in &req.items {
+        match item {
+            ConversationItem::System(_) => input_index += 1,
+            ConversationItem::User(user) => {
+                // A user item is always one EasyMessage. The structured content
+                // index counts only parts emitted by the typed converter: an
+                // image dropped for lack of vision support has no slot to patch.
+                let mut content_index = 0usize;
+                for part in &user.content {
+                    match part {
+                        ContentPart::Text { .. } => content_index += 1,
+                        ContentPart::Image { .. } if req.supports_vision => content_index += 1,
+                        ContentPart::Image { .. } => {}
+                        ContentPart::Opaque { provider, wire }
+                            if *provider == OpaqueProvider::Responses =>
+                        {
+                            // The helper must be able to form a typed content
+                            // slot before we replace it. Otherwise its visible
+                            // marker is the deliberate degradation path.
+                            if serde_json::from_value::<rs::InputContent>(wire.clone()).is_ok() {
+                                content_overrides.push(crate::ResponsesRawContentOverride {
+                                    input_index,
+                                    content_index,
+                                    wire: wire.clone(),
+                                });
+                            }
+                            content_index += 1;
+                        }
+                        ContentPart::Opaque { .. } => content_index += 1,
+                    }
+                }
+                input_index += 1;
+            }
+            ConversationItem::Reasoning(_) | ConversationItem::ToolResult(_) => input_index += 1,
+            ConversationItem::Assistant(assistant) => {
+                if !assistant.content.is_empty() {
+                    input_index += 1;
+                }
+                input_index += assistant.tool_calls.len();
+            }
+            ConversationItem::BackendToolCall(backend) => {
+                // Known typed tool variants never need patching. For Other,
+                // mirror the conversion function: raw replay is valid only if
+                // it parses as an input `Item`; output-only/vendor shapes use a
+                // marker and must not replace it with a request-rejected object.
+                if let BackendToolKind::Other(other) = &backend.kind {
+                    let wire = serde_json::Value::Object(other.wire.clone());
+                    if serde_json::from_value::<rs::Item>(wire.clone()).is_ok() {
+                        item_overrides.push(crate::ResponsesRawItemOverride { input_index, wire });
+                    }
+                }
+                input_index += 1;
+            }
+        }
+    }
+
+    (content_overrides, item_overrides)
+}
+
+/// Restore opaque provider-bound input values after `async-openai` serializes
+/// its closed enums. Invalid/misaligned indexes are deliberately ignored with a
+/// warning: sending raw data into a different message would be worse than the
+/// visible marker the typed conversion already produced.
+pub fn patch_responses_raw_input_overrides(
+    body: &mut serde_json::Value,
+    content_overrides: &[crate::ResponsesRawContentOverride],
+    item_overrides: &[crate::ResponsesRawItemOverride],
+) {
+    let Some(input) = body.get_mut("input").and_then(|v| v.as_array_mut()) else {
+        tracing::warn!("Responses request body has no input array for raw passthrough");
+        return;
+    };
+
+    for override_item in item_overrides {
+        match input.get_mut(override_item.input_index) {
+            Some(slot) => *slot = override_item.wire.clone(),
+            None => tracing::warn!(
+                input_index = override_item.input_index,
+                "Responses raw item override no longer matches serialized input"
+            ),
+        }
+    }
+
+    for override_content in content_overrides {
+        let Some(message) = input.get_mut(override_content.input_index) else {
+            tracing::warn!(
+                input_index = override_content.input_index,
+                "Responses raw content override has no serialized input item"
+            );
+            continue;
+        };
+        let Some(content) = message.get_mut("content").and_then(|v| v.as_array_mut()) else {
+            tracing::warn!(
+                input_index = override_content.input_index,
+                "Responses raw content override target is not structured content"
+            );
+            continue;
+        };
+        match content.get_mut(override_content.content_index) {
+            Some(slot) => *slot = override_content.wire.clone(),
+            None => tracing::warn!(
+                input_index = override_content.input_index,
+                content_index = override_content.content_index,
+                "Responses raw content override no longer matches serialized content"
+            ),
+        }
+    }
 }
 
 /// Inject the `type: "reasoning_text"` discriminator the API requires.
@@ -275,6 +457,31 @@ fn conversation_item_to_input_items(
                 BackendToolKind::CodeInterpreter(ci) => {
                     rs::InputItem::Item(rs::Item::CodeInterpreterCall(ci.clone()))
                 }
+                // Replay the retained wire object. `rs::Item` covers every
+                // `OutputItem` type the API can send back as input, so the
+                // common case parses and round-trips byte for byte.
+                BackendToolKind::Other(o) => {
+                    let wire = serde_json::Value::Object(o.wire.clone());
+                    match serde_json::from_value::<rs::Item>(wire) {
+                        Ok(item) => rs::InputItem::Item(item),
+                        // Not expressible as an input item — a vendor type, or
+                        // an output-only shape like `compaction`. Send an
+                        // assistant text marker instead: it keeps the turn
+                        // ordered and tells the model something happened,
+                        // whereas an item the endpoint rejects fails the whole
+                        // request with a 400.
+                        Err(_) => {
+                            let kind = o.item_type().unwrap_or("unknown");
+                            rs::InputItem::EasyMessage(rs::EasyInputMessage {
+                                r#type: rs::MessageType::default(),
+                                role: rs::Role::Assistant,
+                                content: rs::EasyInputContent::Text(format!(
+                                    "[backend {kind} omitted: not replayable as input]"
+                                )),
+                            })
+                        }
+                    }
+                }
             }]
         }
     }
@@ -309,6 +516,10 @@ fn content_parts_to_easy_input_content(
             // Non-vision model: drop image pixels so the endpoint never sees
             // an image input variant it rejects.
             ContentPart::Image { .. } => None,
+            // Replay a provider-specific part only when it belongs to this wire
+            // format; `rs::InputContent` is a closed enum, so anything else
+            // becomes a visible marker instead of vanishing.
+            ContentPart::Opaque { provider, wire } => Some(opaque_responses_input(*provider, wire)),
         })
         .collect();
 

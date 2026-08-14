@@ -102,7 +102,12 @@ impl GrokRequestHeaders<'_> {
 fn is_responses_ping(data: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(data)
         .ok()
-        .and_then(|value| value.get("type").and_then(|kind| kind.as_str()).map(str::to_owned))
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(|kind| kind.as_str())
+                .map(str::to_owned)
+        })
         .is_some_and(|kind| kind.eq_ignore_ascii_case("ping"))
 }
 
@@ -126,23 +131,23 @@ fn patch_response_event_defaults(value: &mut serde_json::Value) {
     if let Some(resp) = obj.get_mut("response").and_then(|v| v.as_object_mut()) {
         resp.entry("created_at")
             .or_insert_with(|| serde_json::Value::from(0u64));
-        resp.entry("id").or_insert_with(|| serde_json::Value::from(""));
+        resp.entry("id")
+            .or_insert_with(|| serde_json::Value::from(""));
         resp.entry("model")
             .or_insert_with(|| serde_json::Value::from(""));
         resp.entry("object")
             .or_insert_with(|| serde_json::Value::from("response"));
         resp.entry("status")
             .or_insert_with(|| serde_json::Value::from("in_progress"));
-        resp.entry("output").or_insert_with(|| {
-            serde_json::Value::from(Vec::<serde_json::Value>::new())
-        });
+        resp.entry("output")
+            .or_insert_with(|| serde_json::Value::from(Vec::<serde_json::Value>::new()));
         if let Some(usage) = resp.get_mut("usage").and_then(|v| v.as_object_mut()) {
-            usage.entry("input_tokens_details").or_insert_with(|| {
-                serde_json::json!({ "cached_tokens": 0 })
-            });
-            usage.entry("output_tokens_details").or_insert_with(|| {
-                serde_json::json!({ "reasoning_tokens": 0 })
-            });
+            usage
+                .entry("input_tokens_details")
+                .or_insert_with(|| serde_json::json!({ "cached_tokens": 0 }));
+            usage
+                .entry("output_tokens_details")
+                .or_insert_with(|| serde_json::json!({ "reasoning_tokens": 0 }));
         }
     }
     patch_output_text_annotations(value);
@@ -161,9 +166,8 @@ fn patch_output_text_annotations(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             if map.get("type").and_then(|v| v.as_str()) == Some("output_text") {
-                map.entry("annotations").or_insert_with(|| {
-                    serde_json::Value::from(Vec::<serde_json::Value>::new())
-                });
+                map.entry("annotations")
+                    .or_insert_with(|| serde_json::Value::from(Vec::<serde_json::Value>::new()));
             }
             for v in map.values_mut() {
                 patch_output_text_annotations(v);
@@ -1290,15 +1294,30 @@ impl SamplingClient {
             deployment_id: request.x_grok_deployment_id.as_deref(),
             user_id: request.x_grok_user_id.as_deref(),
         };
+        let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
+        let raw_content_overrides = std::mem::take(&mut request.raw_input_content_overrides);
+        let raw_item_overrides = std::mem::take(&mut request.raw_input_item_overrides);
         let mut request_body = serde_json::to_value(&request.inner).map_err(|e| {
             tracing::error!("Failed to serialize responses request: {}", e);
             SamplingError::Serialization(e)
         })?;
         // async-openai's ReasoningTextContent struct omits the `type`
         // discriminator that the Responses API requires on input. Patch
-        // it in post-serialize. This is the last surviving piece of the
-        // old raw_output machinery.
+        // it in post-serialize, then restore provider-bound parts that its
+        // closed input enums would otherwise silently truncate.
+        if !extra_tool_entries.is_empty() {
+            if let Some(tools) = request_body.get_mut("tools").and_then(|v| v.as_array_mut()) {
+                tools.extend(extra_tool_entries);
+            } else {
+                request_body["tools"] = serde_json::Value::Array(extra_tool_entries);
+            }
+        }
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
+        xai_grok_sampling_types::patch_responses_raw_input_overrides(
+            &mut request_body,
+            &raw_content_overrides,
+            &raw_item_overrides,
+        );
         let SentRequest {
             builder,
             sent_bearer,
@@ -1423,6 +1442,8 @@ impl SamplingClient {
             user_id: request.x_grok_user_id.as_deref(),
         };
         let extra_tool_entries = std::mem::take(&mut request.extra_tool_entries);
+        let raw_content_overrides = std::mem::take(&mut request.raw_input_content_overrides);
+        let raw_item_overrides = std::mem::take(&mut request.raw_input_item_overrides);
         let mut request_body = serde_json::to_value(&request.inner).map_err(|e| {
             tracing::error!("Failed to serialize responses request: {}", e);
             SamplingError::Serialization(e)
@@ -1441,6 +1462,11 @@ impl SamplingClient {
             }
         }
         xai_grok_sampling_types::patch_reasoning_text_types(&mut request_body);
+        xai_grok_sampling_types::patch_responses_raw_input_overrides(
+            &mut request_body,
+            &raw_content_overrides,
+            &raw_item_overrides,
+        );
         // Fresh per attempt so signals never leak across retries; `None`
         // (check disabled) sends no header and does no peek work per event.
         let doom_loop = self
@@ -1993,9 +2019,12 @@ impl SamplingClient {
         let x_grok_turn_idx = request.x_grok_turn_idx.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
 
-        // Collect xAI-specific tools that can't be expressed via rs::Tool
-        // (e.g., x_search). These are injected as raw JSON after serialization.
+        // Collect xAI-specific tools and provider-bound input values that
+        // closed async-openai enums cannot serialize without truncation. They
+        // are restored in the final JSON body after typed serialization.
         let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
+        let (raw_content_overrides, raw_item_overrides) =
+            xai_grok_sampling_types::responses_raw_input_overrides(&request);
 
         let responses_request: rs::CreateResponse = (&request).into();
 
@@ -2006,6 +2035,8 @@ impl SamplingClient {
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
+        wrapper.raw_input_content_overrides = raw_content_overrides;
+        wrapper.raw_input_item_overrides = raw_item_overrides;
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);
@@ -2029,6 +2060,9 @@ impl SamplingClient {
         let x_grok_session_id = request.x_grok_session_id.clone();
         let x_grok_turn_idx = request.x_grok_turn_idx.clone();
         let x_grok_agent_id = request.x_grok_agent_id.clone();
+        let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
+        let (raw_content_overrides, raw_item_overrides) =
+            xai_grok_sampling_types::responses_raw_input_overrides(&request);
 
         let responses_request: rs::CreateResponse = (&request).into();
 
@@ -2038,6 +2072,9 @@ impl SamplingClient {
         wrapper.x_grok_session_id = x_grok_session_id;
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_agent_id = x_grok_agent_id;
+        wrapper.extra_tool_entries = extra_tools;
+        wrapper.raw_input_content_overrides = raw_content_overrides;
+        wrapper.raw_input_item_overrides = raw_item_overrides;
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);

@@ -3358,6 +3358,9 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
                     ContentPart::Image { .. } => {
                         panic!("image should have been stripped")
                     }
+                    ContentPart::Opaque { .. } => {
+                        panic!("opaque provider part is not the image placeholder")
+                    }
                 }
             }
             _ => panic!("expected User item"),

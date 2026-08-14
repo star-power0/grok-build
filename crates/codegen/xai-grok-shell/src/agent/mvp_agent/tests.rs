@@ -2239,6 +2239,7 @@ fn find_model_by_id_prefers_key_then_falls_back_to_slug() {
             supported_in_api: true,
             reasoning_effort: None,
             supports_reasoning_effort: false,
+            supports_vision: true,
             reasoning_efforts: Vec::new(),
             supports_backend_search: false,
             compactions_remaining: None,

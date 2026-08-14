@@ -11,7 +11,8 @@ mod responses;
 pub use chat_completions::{conversation_item_to_chat_message, conversation_to_chat_messages};
 pub use messages::build_messages_request;
 pub use responses::{
-    extra_tool_entries, patch_reasoning_text_types, response_to_conversation_items,
+    extra_tool_entries, patch_reasoning_text_types, patch_responses_raw_input_overrides,
+    response_to_conversation_items, responses_raw_input_overrides,
 };
 
 use std::sync::Arc;
@@ -345,6 +346,11 @@ impl BackendToolCallItem {
             BackendToolKind::WebSearch(ws) => ws.id.as_str(),
             BackendToolKind::XSearch(ct) => ct.id.as_str(),
             BackendToolKind::CodeInterpreter(ci) => ci.id.as_str(),
+            // An unmodeled item usually still carries an `id`. When it does
+            // not, an empty string is the honest answer: it makes the dedupe
+            // above treat this call as un-keyed rather than colliding it with
+            // an unrelated one.
+            BackendToolKind::Other(o) => o.id().unwrap_or(""),
         }
     }
 
@@ -381,6 +387,16 @@ impl BackendToolCallItem {
                     .unwrap_or_default();
                 format!("[backend code_interpreter] {code_preview}")
             }
+            // Name the tool but never inline the payload. An unmodeled item can
+            // be a multi-megabyte base64 image (`image_generation_call.result`)
+            // or a full MCP tool listing; splicing that into a summary would
+            // blow up the token estimate this function feeds and poison
+            // compaction input. The wire object stays intact on the item for
+            // replay; only the summary is elided.
+            BackendToolKind::Other(o) => {
+                let kind = o.item_type().unwrap_or("unknown");
+                format!("[backend {kind}]")
+            }
         }
     }
 }
@@ -398,6 +414,46 @@ pub enum BackendToolKind {
     XSearch(rs::CustomToolCall),
     /// Server-side code interpreter execution.
     CodeInterpreter(rs::CodeInterpreterToolCall),
+    /// Any other backend-executed output item, retained verbatim.
+    ///
+    /// The Responses API defines a dozen further server-side items this build
+    /// has no first-class rendering for: `image_generation_call` (whose
+    /// `result` field *is* the generated image, base64-encoded),
+    /// `file_search_call`, `computer_call`, `local_shell_call`, `shell_call`
+    /// and its output, `apply_patch_call` and its output, `mcp_call`,
+    /// `mcp_list_tools`, `mcp_approval_request`, and `compaction`.
+    ///
+    /// Dropping them breaks the conversation in two ways: the generated image
+    /// is destroyed, and the next request omits an item the server already
+    /// emitted, which cold-starts the prefix cache. Holding the untouched wire
+    /// object lets the item replay byte for byte.
+    ///
+    /// The variant is `untagged`, so it is also the landing spot for a
+    /// `tool_type` a future build writes and this one does not know. That
+    /// tolerance cuts both ways: a `tool_type` this build *does* know but whose
+    /// body fails to parse also arrives here rather than failing the session
+    /// load. Preserving the turn is worth more than rejecting it.
+    #[serde(untagged)]
+    Other(BackendToolOther),
+}
+
+/// A backend tool call whose shape this build does not model, kept verbatim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BackendToolOther {
+    pub wire: serde_json::Map<String, serde_json::Value>,
+}
+
+impl BackendToolOther {
+    /// The wire `type` discriminant, when present and a string.
+    pub fn item_type(&self) -> Option<&str> {
+        self.wire.get("type").and_then(|v| v.as_str())
+    }
+
+    /// The wire `id`, when present and a string.
+    pub fn id(&self) -> Option<&str> {
+        self.wire.get("id").and_then(|v| v.as_str())
+    }
 }
 
 // ============================================================================
@@ -412,6 +468,32 @@ pub enum ContentPart {
     Text { text: Arc<str> },
     /// Image content (URL or base64 data URI)
     Image { url: Arc<str> },
+    /// A provider part this build does not model: `input_audio`, `file`,
+    /// `document`, or a vendor extension.
+    ///
+    /// `wire` holds the original object so the part survives a session
+    /// round-trip and can be replayed to the provider that produced it.
+    /// `provider` records which wire format it came from, because the same
+    /// payload is not valid on a different backend.
+    Opaque {
+        provider: OpaqueProvider,
+        wire: serde_json::Value,
+    },
+}
+
+/// Which wire format an [`ContentPart::Opaque`] payload belongs to.
+///
+/// An opaque part is only replayed to the backend that produced it; sending an
+/// Anthropic block to a Chat Completions endpoint would be rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpaqueProvider {
+    ChatCompletions,
+    Messages,
+    Responses,
+    /// Origin not recorded (e.g. restored from an older session file).
+    #[serde(other)]
+    Unknown,
 }
 
 // ============================================================================
@@ -715,7 +797,7 @@ impl StopReason {
 impl From<FinishReason> for StopReason {
     fn from(fr: FinishReason) -> Self {
         match fr {
-            FinishReason::Stop => StopReason::Stop,
+            FinishReason::Stop | FinishReason::Unknown(_) => StopReason::Stop,
             FinishReason::Length => StopReason::Length,
             FinishReason::ToolCalls | FinishReason::FunctionCall => StopReason::ToolCalls,
             FinishReason::ContentFilter => StopReason::ContentFilter,
@@ -1297,7 +1379,10 @@ impl ConversationItem {
                 .iter()
                 .filter_map(|p| match p {
                     ContentPart::Text { text } => Some(text.as_ref()),
-                    ContentPart::Image { .. } => None,
+                    // Non-text parts have no text form. Opaque wire JSON is
+                    // deliberately not stringified: it would pollute prompts and
+                    // compaction input with provider envelopes.
+                    ContentPart::Image { .. } | ContentPart::Opaque { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -1336,6 +1421,11 @@ impl xai_grok_compaction::CompactionItem for ConversationItem {
             Role::User => CompactionRole::User,
             Role::Assistant => CompactionRole::Assistant,
             Role::Tool => CompactionRole::Tool,
+            // `ConversationItem::role()` only returns the four modeled variants,
+            // so this is unreachable in practice. Compaction treats it as a
+            // system turn, the most conservative choice: system turns are the
+            // least likely to be dropped or reordered.
+            Role::Other => CompactionRole::System,
         }
     }
 
@@ -1578,7 +1668,28 @@ pub fn upgrade_legacy_reasoning(
                         }));
                     }
                 }
-                _ => {}
+                // `Message` / `FunctionCall` are already represented on the
+                // assistant row, so skip them here to avoid a duplicate.
+                rs::OutputItem::Message(_) | rs::OutputItem::FunctionCall(_) => {}
+                // Every other backend item (image generation, MCP, file search,
+                // shell, apply-patch, compaction) is lifted to a sibling with
+                // its wire body intact, matching the live streaming path.
+                other => {
+                    if let Ok(serde_json::Value::Object(wire)) = serde_json::to_value(&other) {
+                        let id = wire
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        // An item with no `id` cannot be deduped by id; keep it
+                        // rather than letting one empty key swallow the rest.
+                        if id.is_empty() || sibling_btc_ids_seen.insert(id) {
+                            siblings.push(ConversationItem::BackendToolCall(BackendToolCallItem {
+                                kind: BackendToolKind::Other(BackendToolOther { wire }),
+                            }));
+                        }
+                    }
+                }
             }
         }
         // raw_output is the most fidelitous source; if it was present we
