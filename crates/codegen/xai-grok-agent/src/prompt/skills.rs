@@ -60,7 +60,8 @@ pub struct SkillsConfig {
 /// When `working_directory` is `None`, only User-scoped skills are returned.
 ///
 /// `compat` gates which vendor (`.claude`/`.cursor`) dirs are scanned; pass
-/// `CompatConfig::default()` to preserve the historical all-vendors behavior.
+/// `CompatConfig::default()` uses the current vendor defaults: Cursor on,
+/// Claude off, and only the staged Codex sessions cell enabled.
 pub async fn list_skills(
     working_directory: Option<&str>,
     config: &SkillsConfig,

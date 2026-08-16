@@ -5,13 +5,14 @@
 //! ".claude", ".cursor"]` (and `RULES_DIRS` / `AGENT_FILENAMES`) across ~6
 //! call sites in three crates. This module now owns the canonical cell registry
 //! used by runtime resolution and diagnostics (env var → config TOML → remote
-//! setting → default ON).
+//! setting → vendor default).
 //!
 //! Two forms:
 //! - [`CompatConfigToml`] — raw, parsed from the `[compat]` TOML section. Each
 //!   cell is `Option<bool>` so `None` falls through to the resolution chain.
-//! - [`CompatConfig`] — resolved plain bools consumed at runtime. Every cell
-//!   defaults on.
+//! - [`CompatConfig`] — resolved plain bools consumed at runtime. Cursor cells
+//!   default on, Claude cells default off, and Codex currently enables only
+//!   the staged sessions cell.
 
 use serde::{Deserialize, Serialize};
 
@@ -236,7 +237,8 @@ pub const COMPAT_CELLS: [CompatCell; 18] = [
 
 /// Raw per-vendor compat cells parsed from `[compat.<vendor>]` TOML.
 ///
-/// Resolution order is env override, this value, remote flag, default ON.
+/// Resolution order is env override, this value, remote flag, then the
+/// vendor-specific built-in default.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct VendorCompatToml {
     pub skills: Option<bool>,
@@ -331,13 +333,37 @@ impl Default for VendorCompat {
 
 /// Resolved `[compat]` configuration threaded into compatibility consumers.
 ///
-/// Every cell defaults on. Codex's non-session cells are reserved and are not
-/// consumed by discovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Cursor defaults on; Claude defaults off; Codex's non-session cells are
+/// reserved and are not consumed by discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompatConfig {
     pub cursor: VendorCompat,
     pub claude: VendorCompat,
     pub codex: VendorCompat,
+}
+
+impl Default for CompatConfig {
+    fn default() -> Self {
+        Self {
+            cursor: VendorCompat::default(), // All true
+            claude: VendorCompat {
+                skills: false,
+                rules: false,
+                agents: false,
+                mcps: false,
+                hooks: false,
+                sessions: false,
+            },
+            codex: VendorCompat {
+                skills: false,
+                rules: false,
+                agents: false,
+                mcps: false,
+                hooks: false,
+                sessions: true,
+            },
+        }
+    }
 }
 
 impl CompatConfig {
@@ -471,19 +497,30 @@ mod tests {
         );
 
         let defaults = CompatConfig::default();
-        for cell in COMPAT_CELLS {
-            assert!(
-                defaults.value(cell),
-                "{}.{}",
-                cell.vendor().as_str(),
-                cell.surface().as_str()
-            );
-        }
-        for vendor in [defaults.cursor, defaults.claude, defaults.codex] {
-            assert!(vendor.skills && vendor.rules && vendor.agents);
-            assert!(vendor.mcps && vendor.hooks);
-            assert!(vendor.sessions);
-        }
+
+        // Cursor defaults: all true
+        assert!(defaults.cursor.skills);
+        assert!(defaults.cursor.rules);
+        assert!(defaults.cursor.agents);
+        assert!(defaults.cursor.mcps);
+        assert!(defaults.cursor.hooks);
+        assert!(defaults.cursor.sessions);
+
+        // Claude defaults: all false
+        assert!(!defaults.claude.skills);
+        assert!(!defaults.claude.rules);
+        assert!(!defaults.claude.agents);
+        assert!(!defaults.claude.mcps);
+        assert!(!defaults.claude.hooks);
+        assert!(!defaults.claude.sessions);
+
+        // Codex defaults: reserved cells off; only sessions is staged.
+        assert!(!defaults.codex.skills);
+        assert!(!defaults.codex.rules);
+        assert!(!defaults.codex.agents);
+        assert!(!defaults.codex.mcps);
+        assert!(!defaults.codex.hooks);
+        assert!(defaults.codex.sessions);
 
         assert_eq!(
             COMPAT_CELLS
@@ -510,11 +547,11 @@ mod tests {
     }
 
     #[test]
-    fn skill_config_dirs_all_on_matches_legacy_constant() {
-        // Historical constant was `[".grok", ".agents", ".claude", ".cursor"]`.
+    fn skill_config_dirs_default_excludes_claude() {
+        // Default now excludes .claude (only .grok, .agents, .cursor)
         assert_eq!(
             CompatConfig::default().skill_config_dirs(),
-            vec![".grok", ".agents", ".claude", ".cursor"]
+            vec![".grok", ".agents", ".cursor"]
         );
     }
 
@@ -522,6 +559,9 @@ mod tests {
     fn skill_config_dirs_gates_each_vendor() {
         let mut c = CompatConfig::default();
         c.cursor.skills = false;
+        assert_eq!(c.skill_config_dirs(), vec![".grok", ".agents"]);
+
+        c.claude.skills = true;
         assert_eq!(c.skill_config_dirs(), vec![".grok", ".agents", ".claude"]);
 
         c.claude.skills = false;
@@ -534,11 +574,11 @@ mod tests {
     }
 
     #[test]
-    fn rules_dirs_all_on_matches_legacy_constant() {
-        // Historical `RULES_DIRS` was `[".grok/rules", ".claude/rules", ".cursor/rules"]`.
+    fn rules_dirs_default_excludes_claude() {
+        // Default now excludes .claude/rules (only .grok/rules, .cursor/rules)
         assert_eq!(
             CompatConfig::default().rules_dirs(),
-            vec![".grok/rules", ".claude/rules", ".cursor/rules"]
+            vec![".grok/rules", ".cursor/rules"]
         );
     }
 
@@ -546,16 +586,34 @@ mod tests {
     fn rules_dirs_gates_each_vendor() {
         let mut c = CompatConfig::default();
         c.cursor.rules = false;
-        assert_eq!(c.rules_dirs(), vec![".grok/rules", ".claude/rules"]);
-        c.claude.rules = false;
         assert_eq!(c.rules_dirs(), vec![".grok/rules"]);
+
+        c.claude.rules = true;
+        assert_eq!(c.rules_dirs(), vec![".grok/rules", ".claude/rules"]);
     }
 
     #[test]
-    fn agent_filenames_all_on_matches_legacy_constant() {
-        // Historical `AGENT_FILENAMES`.
+    fn agent_filenames_default_excludes_claude_subdir() {
+        // Default now excludes .claude/ subdirectory entries
         assert_eq!(
             CompatConfig::default().agent_filenames(),
+            vec![
+                "Agents.md",
+                "Claude.md",
+                "CLAUDE.md",
+                "CLAUDE.local.md",
+                "AGENT.md",
+                "AGENTS.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_filenames_includes_claude_subdir_when_enabled() {
+        let mut c = CompatConfig::default();
+        c.claude.agents = true;
+        assert_eq!(
+            c.agent_filenames(),
             vec![
                 "Agents.md",
                 "Claude.md",
@@ -570,36 +628,16 @@ mod tests {
     }
 
     #[test]
-    fn agent_filenames_drops_claude_subdir_when_off() {
-        let mut c = CompatConfig::default();
-        c.claude.agents = false;
-        assert_eq!(
-            c.agent_filenames(),
-            vec![
-                "Agents.md",
-                "Claude.md",
-                "CLAUDE.md",
-                "CLAUDE.local.md",
-                "AGENT.md",
-                "AGENTS.md",
-            ]
-        );
-    }
-
-    #[test]
-    fn agents_home_dirs_all_on_matches_legacy_constant() {
-        // Historical home scan was `[".claude", ".cursor"]`.
-        assert_eq!(
-            CompatConfig::default().agents_home_dirs(),
-            vec![".claude", ".cursor"]
-        );
+    fn agents_home_dirs_default_excludes_claude() {
+        // Default now excludes .claude (only .cursor)
+        assert_eq!(CompatConfig::default().agents_home_dirs(), vec![".cursor"]);
     }
 
     #[test]
     fn agents_home_dirs_gates_each_vendor() {
         let mut c = CompatConfig::default();
-        c.claude.agents = false;
-        assert_eq!(c.agents_home_dirs(), vec![".cursor"]);
+        c.claude.agents = true;
+        assert_eq!(c.agents_home_dirs(), vec![".claude", ".cursor"]);
         c.cursor.agents = false;
         assert!(c.agents_home_dirs().is_empty());
     }

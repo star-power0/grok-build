@@ -16,6 +16,8 @@
 - 非标准 Responses `ping` 心跳。
 - Chat Completions 流式空 `finish_reason`。
 - OpenAI Chat Completions / Responses 后端不接受工具结果图片块导致的 Agent 崩溃；“射”站点只是实测样本，修复按后端通用生效。
+- Windows PTY harness：修复 Unix-only `process_has_exited_without_reap` 在 Windows 工作区的无条件导入，完整工作区不再因 `E0432` 中断编译。
+- 兼容性默认值：Cursor 默认开启；Claude 默认关闭，需通过 `[compat.claude]` 或对应 `GROK_CLAUDE_*_ENABLED` 环境变量显式开启；Codex 当前仅提供 staged Sessions 单元。
 - 三协议保真与安全降级：Responses 的 opaque input file/backend item 通过最终请求体位置恢复扩展字段；
   image/MCP/backend output、incomplete reason、stream lifecycle 可保留。Chat 兼容未建模 role/content，
   多 choice 不会拼接成单一回答。Messages 保留 redacted/multiple thinking 与未知合法 event/block/delta，

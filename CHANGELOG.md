@@ -1,6 +1,15 @@
-# Changelog
+## [0.2.120-star-power0.3] - 2026-08-15
 
-本文件记录 `star-power0/grok-build` 兼容性 fork 相对上游的修改。
+### Fixed
+- **Windows workspace compilation**: gated the Unix-only `process_has_exited_without_reap` import in the PTY harness, removing the Windows `E0432` unresolved-import failure.
+- **Windows test compilation**: gated Unix-only login-environment capture tests with their Unix-only helper, so the `xai-grok-tools` test crate no longer references a function absent on Windows.
+
+### Changed
+- **Compatibility defaults**: Cursor compatibility remains enabled by default; Claude compatibility is now disabled by default until explicitly enabled; Codex keeps only the staged sessions cell enabled because the other cells do not yet have runtime consumers.
+- Retained the `.2` protocol-preservation and safe-degradation behavior for Responses, Chat Completions, and Anthropic Messages, with the documented Messages compatibility boundary.
+
+### Validation boundary
+- Windows workspace `cargo check` is the compile gate for this release. Some Windows test binaries cannot start in the current environment (`STATUS_ENTRYPOINT_NOT_FOUND`), so that limitation is not reported as a passing test run.
 
 ## [0.2.120-star-power0.1] - 2026-08-09
 

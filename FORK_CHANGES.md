@@ -4,7 +4,7 @@
 
 - 上游基线：`SOURCE_REV` 中记录的 revision。
 - 配套桌面端：[star-power0/grok-app](https://github.com/star-power0/grok-app)。
-- 当前发布：`v0.2.120-star-power0.2`。
+- 当前发布：`v0.2.120-star-power0.3`。
 - 适用平台：当前仅提供 Windows x64 二进制包。
 
 ## 为什么需要这个 fork
@@ -83,9 +83,14 @@ Responses 的工具结果本身就是文本语义，因此图片改为文本摘�
 展开查看全文（见 grok-app 的 `session_tool_artifact`）。也就是说：模型看到符合其协议
 的内容，用户仍能看到完整原始结果。
 
-## 与 Grok App 配套使用
+### 5. Windows 构建与兼容性默认值（2026-08-15）
 
-1. 从本仓库 Releases 下载 `grok-build-v0.2.120-star-power0.2-windows-x64.zip` 并解压；
+- 修复 PTY 测试 harness 在 Windows 工作区无条件导入 Unix-only `process_has_exited_without_reap` 导致的 `E0432` 编译失败。
+- Cursor 兼容性默认开启；Claude 兼容性默认关闭，需通过 `[compat.claude]` 或对应环境变量显式开启；Codex 当前只启用 staged `sessions` 单元，其他单元仍为保留字段。
+- 该默认值变化只影响未显式配置的兼容性单元，显式 TOML、环境变量和远程设置仍按既有优先级解析。
+
+
+1. 从本仓库 Releases 下载 `grok-cli-v0.2.120-star-power0.3-windows-x64.zip` 并解压；
 2. 在 Grok App 的 CLI 路径设置中选择解压后的 `grok.exe`；
 3. 从 [Grok App Releases](https://github.com/star-power0/grok-app/releases) 下载 GUI；
 4. 在自定义站点中按原有方式配置模型与协议。

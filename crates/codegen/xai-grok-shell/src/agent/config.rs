@@ -703,7 +703,7 @@ fn resolve_compaction_detail_from(
         .unwrap_or_default()
 }
 /// Resolve a single vendor-compat cell: env > `[compat]` TOML > remote settings
-/// remote flag > default ON.
+/// remote flag > vendor-specific default.
 fn resolve_compat_cell(
     env: &str,
     cfg: Option<bool>,
@@ -1601,7 +1601,7 @@ pub struct Config {
     #[serde(skip)]
     pub auto_wake_enabled: bool,
     /// Resolved vendor-compat config (env → `[compat]` TOML → feature flag →
-    /// default ON), built from `compat` + `remote_settings` in
+    /// vendor-specific default), built from `compat` + `remote_settings` in
     /// `resolve_runtime_fields`. Threaded into skills / rules / AGENTS.md
     /// discovery.
     #[serde(skip)]
@@ -2446,7 +2446,7 @@ impl Config {
     /// remote settings `doom_loop_recovery` object (a partial remote object only
     /// overrides the fields it sets). Gate precedence: env
     /// `GROK_DOOM_LOOP_RECOVERY` > TOML `enabled` > remote `enabled` >
-    /// default ON — each layer's `false` is an independent kill switch, and
+    /// default behavior - each layer's `false` is an independent kill switch, and
     /// `None` IS the off state, so disabled has exactly one spelling.
     /// Tunables have no env layer (TOML > remote > default) and are clamped
     /// to their documented ranges. Returns the composite runtime policy
