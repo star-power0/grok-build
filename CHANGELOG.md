@@ -1,3 +1,12 @@
+## [1.0.50-star-power0.4] - 2026-10-09
+
+### Fixed
+- **API 426 Upgrade Required**: aligned base version to 1.0.50 (`1.0.50-star-power0.4`), completely resolving xAI official backend 426 minimum version enforcement (which required CLI >= 1.0.13).
+- **Windows clipboard concurrency**: cherry-picked upstream exclusive locking protection for `arboard` operations on Windows, preventing sporadic clipboard collision and deadlocks during rapid copy-paste actions.
+
+### Changed
+- Preserved all custom fork capabilities (three-protocol preservation, sparse SSE frame tolerance for DeepSeek/third-party OpenAI relays, PTY/NUL compatibility).
+
 ## [0.2.120-star-power0.3] - 2026-08-15
 
 ### Fixed
